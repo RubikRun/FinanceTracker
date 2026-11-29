@@ -66,6 +66,7 @@ class CloudHost:
         self._session_factory = session_factory
         self.saving = False
         self._interaction = False
+        self._record_dialog_open = False
         self._direct = False
         self._shut = False
         self._close_after_save = False
@@ -97,11 +98,13 @@ class CloudHost:
             self._shut
             or self._direct
             or self.saving
-            or self._interaction
             or self.runner.busy
         ):
             return
-        self._run(self._poll_job, self._after_poll)
+        if self._record_dialog_open:
+            self._run(self.session.poll_record_dialog, self._after_poll)
+        elif not self._interaction:
+            self._run(self._poll_job, self._after_poll)
 
     def begin_mutation(self, proceed: Callable[[], None]) -> None:
         """Run ``proceed`` once editing is allowed. A paused session resumes first."""
@@ -126,17 +129,22 @@ class CloudHost:
                     announce_reload=False,
                 )
                 return
-            try:
-                proceed()
-            finally:
-                if not self.saving:
-                    self._interaction = False
+            self._run_record_dialog(proceed)
 
         if self.runner.busy:
             self._interaction = True
             self._run(lambda: self.session.status, start)
             return
         start()
+
+    def _run_record_dialog(self, proceed: Callable[[], None]) -> None:
+        self._record_dialog_open = True
+        try:
+            proceed()
+        finally:
+            self._record_dialog_open = False
+            if not self.saving:
+                self._interaction = False
 
     def after_local_change(self) -> None:
         """The window already changed the in-memory store. Upload one snapshot."""
@@ -158,7 +166,7 @@ class CloudHost:
         self._run(self.session.save, self._after_save)
 
     def retry_save(self) -> None:
-        if self._shut or self.saving or self._direct or not self.session.can_edit:
+        if self._shut or self.saving or self._direct or not self.session.status.can_retry_save:
             return
         self.saving = True
         self._interaction = True
@@ -374,11 +382,7 @@ class CloudHost:
                 self.prompts.warn("Read-only", status.message)
                 self._maybe_continue_close()
                 return
-            try:
-                then()
-            finally:
-                if not self.saving:
-                    self._interaction = False
+            self._run_record_dialog(then)
 
         self._run(self.session.resume, done)
 

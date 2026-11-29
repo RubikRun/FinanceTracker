@@ -7,6 +7,7 @@ from decimal import Decimal
 
 import pytest
 
+from finance.crypto import decrypt
 from finance.drive_adapter import LOCK_FILE_NAME, snapshot_name
 from finance.lock import LockDocument, decode_lock, encode_lock
 from finance.session import (
@@ -40,7 +41,7 @@ from tests.test_session import (
 )
 from ui.cloud_host import CloudHost
 from ui.cloud_open import continue_open
-from ui.cloud_status import CLOSE_CANCEL, CLOSE_DISCARD, CLOSE_RETRY, CLOSE_WAIT
+from ui.cloud_status import ACTION_RETRY, CLOSE_CANCEL, CLOSE_DISCARD, CLOSE_RETRY, CLOSE_WAIT
 from ui.session_runner import InlineRunner
 
 
@@ -233,6 +234,101 @@ def test_losing_the_lock_disables_editing_and_does_not_upload(opened) -> None:
     assert session.store is not None
     assert any(record.note == "kept-local" for record in session.store.income)
     assert "kept-local" not in listener.view.detail
+
+
+def test_record_dialog_heartbeats_and_saves_after_a_timer_gap(opened) -> None:
+    host, listener, fake, session, _, _root = opened
+    original_token = decode_lock(_lock_bytes(fake)).session_token
+
+    def complete_form():
+        for minute in range(1, 5):
+            now = NOW + timedelta(minutes=minute)
+            fake.date_header = _http_date(now)
+            host.note_activity()
+            host.poll()
+            lock = decode_lock(_lock_bytes(fake))
+            assert lock.heartbeat_at_utc == now
+            assert lock.session_token == original_token
+        # The machine sleeps before the form is submitted.
+        fake.date_header = _http_date(NOW + timedelta(minutes=12))
+        _add(session)
+        host.after_local_change()
+
+    host.begin_mutation(complete_form)
+    assert listener.view.title == "Connected — saved"
+    assert not session.dirty
+    assert session.generation == 2
+    assert len(_snapshots(fake)) == 2
+
+
+def test_submit_queues_save_behind_dialog_heartbeat(opened) -> None:
+    host, listener, fake, session, _, _root = opened
+    runner = GateRunner()
+    host.runner = runner
+
+    def submit():
+        fake.date_header = _http_date(NOW + timedelta(minutes=4))
+        host.poll()
+        _add(session)
+        host.after_local_change()
+
+    host.begin_mutation(submit)
+    assert len(runner.jobs) == 2
+    runner.finish()
+    assert listener.view.saving
+    assert session.dirty
+    assert len(_snapshots(fake)) == 1
+    runner.finish()
+    assert not session.dirty
+    assert session.generation == 2
+
+
+@pytest.mark.parametrize("retry_from", ["window", "close", "system_close"])
+def test_retry_after_lock_read_outage_saves_the_pending_record(opened, retry_from) -> None:
+    host, listener, fake, session, prompts, _root = opened
+    fake.fail_get_ids.add(LOCK_ID)
+    fake.get_error = TimeoutError()
+    prompts._choices.append("keep")
+    _add(session)
+    host.after_local_change()
+    assert session.dirty and not session.can_edit
+    assert not listener.view.edits_offered
+    assert listener.view.action_id == ACTION_RETRY
+    assert len(_snapshots(fake)) == 1
+    intended = session.store.to_json_bytes()
+
+    if retry_from == "window":
+        host.primary_action()
+        assert listener.view.title == "Connected — saved"
+    else:
+        prompts._choices.append(CLOSE_RETRY)
+        if retry_from == "close":
+            host.request_close()
+            assert listener.quit
+        else:
+            assert host.close_synchronously()
+    assert not session.dirty
+    assert session.generation == 2
+    assert len(_snapshots(fake)) == 2
+    newest = next(item for item in _snapshots(fake) if item.name.startswith("finance_snapshot_g000002_"))
+    assert decrypt(newest.content, PASSPHRASE).plaintext == intended
+
+
+def test_retry_does_not_overwrite_another_editors_lock(opened) -> None:
+    host, listener, fake, session, prompts, _root = opened
+    fake.fail_get_ids.add(LOCK_ID)
+    fake.get_error = TimeoutError()
+    prompts._choices.extend(["keep", "keep"])
+    _add(session)
+    host.after_local_change()
+    assert listener.view.action_id == ACTION_RETRY
+    _held_lock(fake)
+    other_lock = _lock_bytes(fake)
+    host.primary_action()
+    assert session.dirty and not session.can_edit
+    assert listener.view.action_id != ACTION_RETRY
+    assert len(_snapshots(fake)) == 1
+    assert _lock_bytes(fake) == other_lock
 
 
 def test_idle_pause_resume_reloads_and_activity_resets_the_timer(opened) -> None:

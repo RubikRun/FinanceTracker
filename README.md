@@ -324,10 +324,10 @@ One permanent `finance_lock.json` lives in the Drive folder. It is updated in pl
 
 - While the other person holds the lock, this window opens **read-only** and can still show totals, tables, and the chart. Add, edit, and delete are hidden.
 - After about 10 minutes with no typing or clicking, and with nothing unsaved, the lock is released and the window shows **Paused**. Click **Resume editing**. If the other computer saved in the meantime, the window reloads that data before an edit dialog opens.
-- A heartbeat updates the lock about every 30 seconds, using Drive's clock.
+- A heartbeat updates the lock about every 30 seconds, using Drive's clock. An open Add, Edit, or Delete dialog counts as an edit in progress and keeps the heartbeat running.
 - After a crash, the same computer can take its own lock back on the next start.
 - A lock from the other computer is stale after about 3 minutes without a heartbeat. The window explains that and waits for an explicit confirmation before taking it. Check that the other app is closed first.
-- A laptop that slept while holding the lock cannot save until it has checked the lock again.
+- After sleep, Save rechecks ownership before uploading. If Drive is temporarily unreachable, the transaction stays in the window. **Verify lock and retry** saves it once this window confirms it still owns the lock and its snapshot is current.
 
 ### Offline and errors
 

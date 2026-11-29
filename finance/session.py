@@ -147,6 +147,13 @@ class SessionStatus:
     lock_mode: str = ""
     confirmation_pending: bool = False
 
+    @property
+    def can_retry_save(self) -> bool:
+        return self.can_edit or (
+            self.dirty and self.mode == MODE_ACCESS_LOST
+            and self.lock_mode in (MODE_UNVERIFIED, MODE_UNAVAILABLE)
+        )
+
     def __repr__(self) -> str:
         return (
             f"SessionStatus(mode={self.mode!r}, can_edit={self.can_edit!r}, "
@@ -164,11 +171,9 @@ class _SessionStore(FinanceStore):
         income,
         next_id: int,
         allows_edit: Callable[[], bool],
-        changed: Callable[[], None],
     ) -> None:
         super().__init__(path, spending, income, next_id)
         self._allows_edit = allows_edit
-        self._changed = changed
 
     @classmethod
     def adopt(
@@ -176,10 +181,9 @@ class _SessionStore(FinanceStore):
         source: FinanceStore,
         path: Path,
         allows_edit: Callable[[], bool],
-        changed: Callable[[], None],
     ) -> _SessionStore:
         clone = FinanceStore.from_json_bytes(source.to_json_bytes(), path)
-        return cls(path, clone.spending, clone.income, clone._next_id, allows_edit, changed)
+        return cls(path, clone.spending, clone.income, clone._next_id, allows_edit)
 
     def save(self) -> None:
         raise SessionError(
@@ -188,31 +192,23 @@ class _SessionStore(FinanceStore):
 
     def add_spending(self, amount, category, on_date, user, note="", recorded_on=None):
         self._require_edit()
-        record = super().add_spending(
+        return super().add_spending(
             amount, category, on_date, user, note, recorded_on=recorded_on
         )
-        self._changed()
-        return record
 
     def add_income(self, amount, on_date, user, note="", recorded_on=None):
         self._require_edit()
-        record = super().add_income(amount, on_date, user, note, recorded_on=recorded_on)
-        self._changed()
-        return record
+        return super().add_income(amount, on_date, user, note, recorded_on=recorded_on)
 
     def update_record(self, record_id, record_type, amount, on_date, note="", category=""):
         self._require_edit()
-        record = super().update_record(
+        return super().update_record(
             record_id, record_type, amount, on_date, note=note, category=category
         )
-        self._changed()
-        return record
 
     def delete_record(self, record_id):
         self._require_edit()
-        record = super().delete_record(record_id)
-        self._changed()
-        return record
+        return super().delete_record(record_id)
 
     def _require_edit(self) -> None:
         if not self._allows_edit():
@@ -576,7 +572,7 @@ class FinanceSession:
         previous = self._store
         restored = FinanceStore.from_json_bytes(plaintext, self._memory_path)
         self._store = _SessionStore.adopt(
-            restored, self._memory_path, self._allows_edit, self._after_mutation
+            restored, self._memory_path, self._allows_edit
         )
         self._lock.set_dirty(True)
         try:
@@ -684,7 +680,7 @@ class FinanceSession:
         if self._closed:
             return self._publish(MODE_CLOSED, "This session is closed. Nothing was saved.", can_edit=False)
         if (
-            self._mode != MODE_EDITABLE
+            not self._status.can_retry_save
             or self._store is None
             or self._repo is None
             or self._lock is None
@@ -702,7 +698,12 @@ class FinanceSession:
                 can_edit=True,
             )
         self._lock.set_dirty(True)
-        confirmed = self._lock.confirm_for_save()
+        if self._lock.status.mode in (MODE_UNVERIFIED, MODE_UNAVAILABLE):
+            confirmed = self._lock.reverify()
+        else:
+            confirmed = self._lock.confirm_for_save()
+            if confirmed.mode == MODE_UNVERIFIED:
+                confirmed = self._lock.reverify()
         if not confirmed.can_edit:
             return self._from_lock(confirmed)
         try:
@@ -766,9 +767,8 @@ class FinanceSession:
                 # The close prompt explicitly allows leaving the upload unconfirmed.
                 pass
             self._restore_committed()
-            if self._lock is not None:
-                self._lock.set_dirty(False)
         if self._lock is not None:
+            self._lock.set_dirty(False)
             self._lock.close()
         self._closed = True
         return self._publish(MODE_CLOSED, "The session is closed.", can_edit=False)
@@ -788,6 +788,20 @@ class FinanceSession:
             return self._status
         self._sync_dirty()
         return self._from_lock(self._lock.poll())
+
+    def poll_record_dialog(self) -> SessionStatus:
+        """Maintain the lock while the GUI is collecting an unfinished edit.
+
+        The GUI can submit its draft while this call is in flight. Leave the
+        store and published status to the queued save or next ordinary poll.
+        """
+        if self._lock is not None and not self._closed:
+            self._lock.note_activity()
+            if self._lock.status.mode in (MODE_UNVERIFIED, MODE_UNAVAILABLE):
+                self._lock.reverify()
+            else:
+                self._lock.poll()
+        return self._status
 
     def resume(self) -> SessionStatus:
         """Take the lock again after idle and refresh a changed snapshot."""
@@ -897,7 +911,7 @@ class FinanceSession:
                 choices=loaded.choices or (CHOICE_CANCEL,),
             )
         self._store = _SessionStore.adopt(
-            source, self._memory_path, self._allows_edit, self._after_mutation
+            source, self._memory_path, self._allows_edit
         )
         self._committed = None
         self._generation = None
@@ -963,7 +977,7 @@ class FinanceSession:
                 backup_text,
             )
         self._store = _SessionStore.adopt(
-            source, self._memory_path, self._allows_edit, self._after_mutation
+            source, self._memory_path, self._allows_edit
         )
         self._committed = None
         self._generation = None
@@ -1196,7 +1210,7 @@ class FinanceSession:
             if parsed.to_json_bytes() != decrypted.plaintext:
                 continue
             self._store = _SessionStore.adopt(
-                parsed, self._memory_path, self._allows_edit, self._after_mutation
+                parsed, self._memory_path, self._allows_edit
             )
             self._committed = self._store.to_json_bytes()
             self._generation = decrypted.metadata.generation
@@ -1275,7 +1289,7 @@ class FinanceSession:
         if loaded.store is None:
             return
         self._store = _SessionStore.adopt(
-            loaded.store, self._memory_path, self._allows_edit, self._after_mutation
+            loaded.store, self._memory_path, self._allows_edit
         )
         self._committed = self._store.to_json_bytes()
         self._generation = loaded.generation
@@ -1293,15 +1307,11 @@ class FinanceSession:
             return
         restored = FinanceStore.from_json_bytes(self._committed, self._memory_path)
         self._store = _SessionStore.adopt(
-            restored, self._memory_path, self._allows_edit, self._after_mutation
+            restored, self._memory_path, self._allows_edit
         )
 
     def _allows_edit(self) -> bool:
         return self.can_edit and not (self._repo is not None and self._repo.confirmation_pending)
-
-    def _after_mutation(self) -> None:
-        if self._lock is not None:
-            self._lock.set_dirty(self.dirty)
 
     def _sync_dirty(self) -> None:
         if self._lock is not None:

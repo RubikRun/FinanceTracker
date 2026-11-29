@@ -90,7 +90,7 @@ def cloud_view(status: SessionStatus, *, saving: bool) -> CloudView:
             tone="pending",
         )
     if status.confirmation_pending:
-        if status.can_edit:
+        if status.can_retry_save:
             action_id, label = ACTION_RETRY, "Verify and retry"
         else:
             action_id, label, _ = _read_only_action(status)
@@ -116,11 +116,12 @@ def cloud_view(status: SessionStatus, *, saving: bool) -> CloudView:
             tone="warn",
         )
     if status.dirty:
+        retry = status.can_retry_save
         return CloudView(
             title="Changes not saved — editing disabled",
             detail=detail,
-            action_id=ACTION_DISCARD,
-            action_label="Discard unsaved changes",
+            action_id=ACTION_RETRY if retry else ACTION_DISCARD,
+            action_label="Verify lock and retry" if retry else "Discard unsaved changes",
             edits_offered=False,
             saving=False,
             tone="warn",
@@ -224,7 +225,7 @@ def close_prompt(
         )
     if status.confirmation_pending:
         options = [(CLOSE_DISCARD, "Close without confirmation"), (CLOSE_CANCEL, "Keep open")]
-        if status.can_edit:
+        if status.can_retry_save:
             options.insert(0, (CLOSE_RETRY, "Verify and retry"))
         return (
             "Save unconfirmed",
@@ -233,16 +234,14 @@ def close_prompt(
             tuple(options),
         )
     if is_dirty:
+        options = [(CLOSE_DISCARD, "Discard Unsaved Changes"), (CLOSE_CANCEL, "Cancel")]
+        if status.can_retry_save:
+            options.insert(0, (CLOSE_RETRY, "Retry Save"))
         return (
             "Unsaved changes",
-            "Unsaved changes are still in this window. Closing can retry the save, "
-            "or discard them and return to the last saved snapshot. "
-            "Cancel leaves the window open and keeps the lock.",
-            (
-                (CLOSE_RETRY, "Retry Save"),
-                (CLOSE_DISCARD, "Discard Unsaved Changes"),
-                (CLOSE_CANCEL, "Cancel"),
-            ),
+            "Your changes are still in this window. Cancel keeps them here. "
+            "Discard closes the window and drops the unsaved changes.",
+            tuple(options),
         )
     return None
 
