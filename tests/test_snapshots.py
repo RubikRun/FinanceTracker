@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -36,6 +37,7 @@ from finance.snapshots import (
     OUTCOME_REFUSED,
     OUTCOME_SAVED,
     OUTCOME_UNCHANGED,
+    OUTCOME_UNAVAILABLE,
     OUTCOME_UNREADABLE,
     KnownSnapshot,
     SnapshotRepository,
@@ -617,6 +619,70 @@ def test_newly_visible_same_generation_peer_blocks_the_next_save(session: Sessio
     reloaded = session.repo.reload()
     assert reloaded.file_id == (peer_id if days < 0 else saved.file_id)
     assert set(reloaded.conflict_file_ids) == {peer_id, saved.file_id}
+
+
+def test_damaged_transfer_cannot_roll_back_the_reader(session: Session, monkeypatch) -> None:
+    session.repo.load_latest()
+    store = _store(session.root / "memory.json")
+    assert session.repo.save(store).generation == 1
+    profile = session.root / "reader"
+    reader = _repo(session.adapter, profile, session.clock)
+    older = reader.load_latest().store
+    assert older is not None
+    _grow(store, 2)
+    latest = session.repo.save(store)
+    assert latest.generation == 2
+
+    download = session.adapter.download
+
+    def truncated(file_id: str) -> bytes:
+        data = download(file_id)
+        return data[:-1] if file_id == latest.file_id else data
+
+    with monkeypatch.context() as patch:
+        patch.setattr(session.adapter, "download", truncated)
+        assert reader.reload().outcome == OUTCOME_UNAVAILABLE
+    _grow(older, 3)
+    assert reader.save(older).outcome == OUTCOME_FAILED
+    reopened = _repo(session.adapter, profile, session.clock).load_latest()
+    assert reopened.file_id == latest.file_id
+    assert reopened.store is not None
+    assert reopened.store.to_json_bytes() == store.to_json_bytes()
+    assert _generations(session.fake, trashed=False) == [1, 2]
+
+
+def test_backup_listing_cannot_cache_a_misdirected_download(session: Session, monkeypatch) -> None:
+    session.repo.load_latest()
+    store = _store(session.root / "memory.json")
+    first = session.repo.save(store)
+    _grow(store, 2)
+    latest = session.repo.save(store)
+    reader = _repo(session.adapter, session.root / "reader", session.clock)
+    download = session.adapter.download
+
+    def misdirected(file_id: str) -> bytes:
+        return download(first.file_id if file_id == latest.file_id else file_id)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(session.adapter, "download", misdirected)
+        reader.describe()
+    assert reader.load_latest().file_id == latest.file_id
+
+
+def test_old_invalid_cache_entry_is_rechecked(session: Session) -> None:
+    session.repo.load_latest()
+    store = _store(session.root / "memory.json")
+    saved = session.repo.save(store)
+    path = session.root / "known_valid.json"
+    cache = json.loads(path.read_text(encoding="utf-8"))
+    cache["format_version"] = 1
+    cache["invalid"][saved.file_id] = cache["verified"].pop(saved.file_id)
+    path.write_text(json.dumps(cache), encoding="utf-8")
+
+    restored = _repo(session.adapter, session.root, session.clock).load_latest()
+    assert restored.file_id == saved.file_id
+    assert restored.store is not None
+    assert restored.store.to_json_bytes() == store.to_json_bytes()
 
 
 def test_corrupt_newest_falls_back_without_trashing(session: Session) -> None:

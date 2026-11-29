@@ -60,7 +60,7 @@ KEEP_DAILY_DAYS = 30
 MIN_KNOWN_VALID = 5
 LOCAL_ENCRYPTED_COPIES = 10
 
-CACHE_FORMAT_VERSION = 1
+CACHE_FORMAT_VERSION = 2
 _MAX_GENERATION = 999999
 _RANDOM_ID = re.compile(r"^[0-9a-f]{12}$")
 
@@ -397,6 +397,10 @@ class KnownValidCache:
             raise SnapshotError(
                 "The known-valid cache could not be read. It was not deleted."
             ) from None
+        # Version 1 could associate a damaged transfer with the intact Drive
+        # file's checksum. Rebuild these derived entries from checked bytes.
+        if isinstance(data, dict) and data.get("format_version") == 1:
+            return
         if not isinstance(data, dict) or data.get("format_version") != CACHE_FORMAT_VERSION:
             raise SnapshotError(
                 "The known-valid cache uses a format this version does not read."
@@ -635,7 +639,6 @@ class SnapshotRepository:
         self._pending_upload: _PendingUpload | None = None
         self._committed: bytes | None = None
         self._session_ids: list[str] = []
-        self._ignored_ids: set[str] = set()
         self._hold: SaveResult | None = None
 
     def load_latest(self) -> LoadResult:
@@ -1046,13 +1049,14 @@ class SnapshotRepository:
             return _failed(str(exc), file_id=file_id, choices=_FAILED_CHOICES)
         try:
             opened = self._verify_upload(uploaded.file, downloaded, document, metadata)
+            _check_download_checksum(uploaded.file, downloaded)
         except (CryptoError, _InvalidSnapshot) as exc:
             reason = _DECRYPT_FAILED if isinstance(exc, CryptoError) else str(exc)
             item = self._drive.find_app_file(file_id)
             if item is None or hashlib.md5(downloaded).hexdigest() != item.md5_checksum:
                 return _failed(reason, file_id=file_id, choices=_FAILED_CHOICES)
             self._pending_upload = None
-            self._ignore(item, reason)
+            self._cache.mark_invalid(item, reason)
             return _failed(
                 reason,
                 generation=generation,
@@ -1079,7 +1083,6 @@ class SnapshotRepository:
                 "Both snapshots were kept. The earlier one is current, and the "
                 "other remains available. Nothing was discarded."
             )
-        self._ignored_ids.discard(file_id)
         self._cache.remember_verified(uploaded.file, opened.metadata)
         self._copies.write(uploaded.file.name, downloaded)
         self._remember_session(file_id)
@@ -1176,30 +1179,29 @@ class SnapshotRepository:
             local = self._copies.read_matching(item.name, item.md5_checksum)
             if local is not None:
                 return local
-        return self._drive.download(item.file_id)
+        return _download_snapshot(self._drive, item)
 
     def _refresh_changed(self, files: Sequence[DriveFile]) -> None:
         """Decrypt a previously verified snapshot only when its checksum changed."""
         for item in _snapshot_files(files):
             if self._cache.stale_verified(item) is None:
                 continue
-            envelope = self._drive.download(item.file_id)
+            envelope = _download_snapshot(self._drive, item)
             try:
                 header = read_unverified_metadata(envelope)
                 if header.generation != item.generation:
-                    self._ignore(item, _NAME_MISMATCH)
+                    self._cache.mark_invalid(item, _NAME_MISMATCH)
                     continue
                 decrypted = decrypt(envelope, self._passphrase)
                 self._store_from_plaintext(
                     decrypted.plaintext, decrypted.metadata, item.name
                 )
             except CryptoError:
-                self._ignore(item, _DECRYPT_FAILED)
+                self._cache.mark_invalid(item, _DECRYPT_FAILED)
                 continue
             except _InvalidSnapshot as exc:
-                self._ignore(item, str(exc))
+                self._cache.mark_invalid(item, str(exc))
                 continue
-            self._ignored_ids.discard(item.file_id)
             self._cache.remember_verified(item, decrypted.metadata)
 
     def _prune(
@@ -1278,7 +1280,7 @@ class SnapshotRepository:
                 entry=cached_header,
             )
         try:
-            envelope = self._drive.download(item.file_id)
+            envelope = _download_snapshot(self._drive, item)
             metadata = read_unverified_metadata(envelope)
         except DriveError:
             return _description(
@@ -1336,12 +1338,8 @@ class SnapshotRepository:
     def _drop_session(self, file_id: str) -> None:
         self._session_ids = [item for item in self._session_ids if item != file_id]
 
-    def _ignore(self, item: DriveFile, reason: str) -> None:
-        self._ignored_ids.add(item.file_id)
-        self._cache.mark_invalid(item, reason)
-
     def _ignored(self, item: DriveFile) -> bool:
-        return item.file_id in self._ignored_ids or self._cache.invalid(item) is not None
+        return self._cache.invalid(item) is not None
 
     def _current_files(
         self, known_ids: Sequence[str] = ()
@@ -1605,10 +1603,21 @@ def _with_conflicts(
     return tuple(marked)
 
 
+def _check_download_checksum(item: DriveFile, envelope: bytes) -> None:
+    if item.md5_checksum and hashlib.md5(envelope).hexdigest() != item.md5_checksum:
+        raise DriveUnavailable("The snapshot download did not match Drive's checksum. Try again.")
+
+
+def _download_snapshot(drive: DriveAdapter, item: DriveFile) -> bytes:
+    envelope = drive.download(item.file_id)
+    _check_download_checksum(item, envelope)
+    return envelope
+
+
 def _describe_header(drive: DriveAdapter, item: DriveFile) -> SnapshotDescription:
     owners = _owner_labels(item)
     try:
-        envelope = drive.download(item.file_id)
+        envelope = _download_snapshot(drive, item)
         metadata = read_unverified_metadata(envelope)
     except DriveError:
         return _description(
