@@ -187,7 +187,8 @@ def test_a_failed_upload_keeps_the_change_and_the_previous_snapshot(opened) -> N
     fake.apply_lost_create = False
     _add(session, note="outage-note")
     host.after_local_change()
-    assert listener.view.title == "Changes not saved"
+    assert listener.view.title == "Save unconfirmed"
+    assert not listener.view.edits_offered
     assert session.dirty is True
     assert len(_snapshots(fake)) == 1
     assert session.store is not None

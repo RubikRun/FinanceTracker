@@ -60,6 +60,7 @@ from .lock import (
     MODE_UNAVAILABLE,
     MODE_UNREADABLE,
     MODE_UNVERIFIED,
+    LockError,
     LockSession,
     LockStatus,
 )
@@ -144,6 +145,7 @@ class SessionStatus:
     backup_path: str | None = None
     data_time: str | None = None
     lock_mode: str = ""
+    confirmation_pending: bool = False
 
     def __repr__(self) -> str:
         return (
@@ -290,8 +292,10 @@ class FinanceSession:
 
     @property
     def dirty(self) -> bool:
-        if self._store is None:
+        if self._closed or self._store is None:
             return False
+        if self._repo is not None and self._repo.confirmation_pending:
+            return True
         if self._committed is None:
             return True
         return self._store.to_json_bytes() != self._committed
@@ -585,6 +589,8 @@ class FinanceSession:
                 str(exc) + " The previous snapshot was left in place.",
                 can_edit=True,
             )
+        if self._repo.confirmation_pending:
+            return self._apply_save(result)
         if result.outcome == OUTCOME_REFUSED:
             self._store = previous
             self._lock.set_dirty(False)
@@ -716,11 +722,10 @@ class FinanceSession:
             return self._publish(
                 self._mode, "There is no Drive snapshot to reload.", can_edit=False
             )
-        if self._lock is not None:
-            self._lock.set_dirty(False)
         try:
+            self._confirm_before_leaving()
             loaded = self._repo.reload()
-        except DriveError as exc:
+        except (DriveError, LockError, SnapshotError, OSError) as exc:
             if self._lock is not None:
                 self._lock.set_dirty(self.dirty)
             return self._publish(
@@ -755,6 +760,11 @@ class FinanceSession:
                 choices=(CHOICE_RETRY_SAVE, CHOICE_DISCARD, CHOICE_CANCEL_CLOSE),
             )
         if discard and self.dirty:
+            try:
+                self._confirm_before_leaving()
+            except (DriveError, LockError, SnapshotError, OSError):
+                # The close prompt explicitly allows leaving the upload unconfirmed.
+                pass
             self._restore_committed()
             if self._lock is not None:
                 self._lock.set_dirty(False)
@@ -762,6 +772,15 @@ class FinanceSession:
             self._lock.close()
         self._closed = True
         return self._publish(MODE_CLOSED, "The session is closed.", can_edit=False)
+
+    def _confirm_before_leaving(self) -> None:
+        if self._repo and self._repo.confirmation_pending and self.can_edit:
+            result = self._repo.confirm_existing()
+            if result is not None:
+                if result.adopted:
+                    self._apply_save(result)
+                elif self._repo.confirmation_pending:
+                    raise SnapshotError(result.message)
 
     def poll(self) -> SessionStatus:
         """Heartbeat, or release the lock when the session is idle and clean."""
@@ -822,7 +841,11 @@ class FinanceSession:
 
     def reload_if_changed(self) -> bool:
         """Recheck the loaded file after taking the lock, before enabling edits."""
-        if self._store is None or self._repo is None or self._repo.base_is_current():
+        if self._store is None or self._repo is None:
+            return False
+        # An interrupted upload can itself be the new head. Keep its intent
+        # until Retry verifies it. Record mutations stay disabled meanwhile.
+        if self._repo.confirmation_pending or self._repo.base_is_current():
             return False
         if self.dirty:
             raise DriveError("The Drive snapshot changed. Your unsaved changes are still in this window.")
@@ -1274,7 +1297,7 @@ class FinanceSession:
         )
 
     def _allows_edit(self) -> bool:
-        return self.can_edit
+        return self.can_edit and not (self._repo is not None and self._repo.confirmation_pending)
 
     def _after_mutation(self) -> None:
         if self._lock is not None:
@@ -1407,6 +1430,7 @@ class FinanceSession:
             backup_path=backup_path,
             data_time=self._data_time,
             lock_mode=lock_mode or "",
+            confirmation_pending=bool(not self._closed and self._repo and self._repo.confirmation_pending),
         )
         self._status = status
         return status

@@ -89,6 +89,22 @@ def cloud_view(status: SessionStatus, *, saving: bool) -> CloudView:
             saving=True,
             tone="pending",
         )
+    if status.confirmation_pending:
+        if status.can_edit:
+            action_id, label = ACTION_RETRY, "Verify and retry"
+        else:
+            action_id, label, _ = _read_only_action(status)
+            if action_id is None:
+                action_id, label = ACTION_DISCARD, "Reload from Drive"
+        return CloudView(
+            title="Save unconfirmed",
+            detail=detail,
+            action_id=action_id,
+            action_label=label,
+            edits_offered=False,
+            saving=False,
+            tone="warn",
+        )
     if status.dirty and status.mode == MODE_EDITABLE and status.can_edit:
         return CloudView(
             title="Changes not saved",
@@ -206,6 +222,16 @@ def close_prompt(
                 (CLOSE_CANCEL, "Keep the window open"),
             ),
         )
+    if status.confirmation_pending:
+        options = [(CLOSE_DISCARD, "Close without confirmation"), (CLOSE_CANCEL, "Keep open")]
+        if status.can_edit:
+            options.insert(0, (CLOSE_RETRY, "Verify and retry"))
+        return (
+            "Save unconfirmed",
+            "Drive may already have this change. Closing ends this attempt. "
+            "An uploaded change will remain on Drive.",
+            tuple(options),
+        )
     if is_dirty:
         return (
             "Unsaved changes",
@@ -223,6 +249,12 @@ def close_prompt(
 
 def unsaved_prompt(status: SessionStatus) -> tuple[str, str, tuple[tuple[str, str], ...]]:
     """After a save that did not stick. Keeping the change is one of the choices."""
+    if status.confirmation_pending:
+        return (
+            "Save unconfirmed",
+            _detail(status),
+            (("keep", "Keep open"), (CHOICE_RELOAD_DISCARD, "Show the Drive copy")),
+        )
     return (
         "Changes not saved",
         status.message,
@@ -241,7 +273,9 @@ def _detail(status: SessionStatus) -> str:
     notice = status.legacy_notice.strip()
     if notice and notice not in message:
         parts.append(notice)
-    if status.dirty and not _mentions_unsaved(message):
+    if status.confirmation_pending:
+        parts.append("Drive may already have this change. Retry to confirm the upload.")
+    elif status.dirty and not _mentions_unsaved(message):
         parts.append("The change is still in this window and is not saved.")
     return "\n".join(parts)
 

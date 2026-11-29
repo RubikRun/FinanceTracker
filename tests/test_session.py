@@ -15,6 +15,7 @@ from finance import default_data_path
 from finance.crypto import SnapshotMetadata, decrypt, encrypt
 from finance.drive_adapter import (
     LOCK_FILE_NAME,
+    DriveUnavailable,
     DriveUploadUncertain,
     GoogleDriveAdapter,
     generation_of_name,
@@ -513,6 +514,53 @@ def test_retry_confirms_the_same_verified_upload(world: World, monkeypatch, appl
     assert saved.generation == 2 and not saved.dirty
     assert decode_lock(_locks(world.fake)[0].content).snapshot_id == snapshot_id
     assert len(_snapshots(world.fake)) == 2
+
+
+@pytest.mark.parametrize("action", ["retry", "reconnect", "reload", "close", "newer"])
+def test_interrupted_save_readback_recovers_by_id(world: World, monkeypatch, action: str) -> None:
+    _plant(world.fake, _records(world.root, "20"), 1, "snap-0001-abcdefghij")
+    _free_lock(world.fake)
+    session = world.session
+    assert session.open_with_passphrase(PASSPHRASE).can_edit
+    session.store.add_income("3", NOW.date(), "Boris")
+    expected = session.store.to_json_bytes()
+    world.fake.hide_created = True
+
+    def unavailable(_file_id):
+        raise DriveUnavailable("Read-back interrupted.")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(world.adapter, "download", unavailable)
+        failed = session.save()
+        assert failed.confirmation_pending and failed.dirty
+        assert session.save().confirmation_pending
+    if action == "newer":
+        _plant(world.fake, _records(world.root, "45"), 3, "snap-0003-abcdefghij")
+        refused = session.save()
+        assert refused.confirmation_pending and refused.dirty
+        assert session.reload_discard().generation == 3
+        assert session.store.income[0].amount == Decimal("45")
+        assert len(_snapshots(world.fake)) == 3
+        return
+    if action == "reconnect":
+        with monkeypatch.context() as outage:
+            outage.setattr(world.adapter, "server_time", lambda: unavailable(None))
+            assert session.save().mode == MODE_ACCESS_LOST
+        assert session.retry_lock().can_edit
+    if action in ("retry", "reconnect"):
+        assert session.save().generation == 2
+    elif action == "reload":
+        assert session.reload_discard().generation == 2
+    session.close(discard=action == "close")
+    assert sum(call["method"] == "create" for call in world.fake.calls) == 1
+    snapshot_id, = world.fake.hidden_ids
+    assert decode_lock(_locks(world.fake)[0].content).snapshot_id == snapshot_id
+    reopened = _session(world.adapter, world.root)
+    try:
+        assert reopened.open_with_passphrase(PASSPHRASE).generation == 2
+        assert reopened.store.to_json_bytes() == expected
+    finally:
+        reopened.close()
 
 
 def test_lock_lost_during_upload_prevents_confirming_the_save(world: World) -> None:
@@ -1057,7 +1105,8 @@ def test_restore_older_version_and_a_local_copy(world: World) -> None:
     )
 
 
-def test_failed_restore_upload_leaves_the_current_snapshot(world: World) -> None:
+@pytest.mark.parametrize("applied", [False, True], ids=["not-created", "created"])
+def test_interrupted_restore_retries_the_same_snapshot(world: World, applied: bool) -> None:
     first = _records(world.root, "11.00")
     second = _records(world.root, "22.00")
     _plant(world.fake, first, 1, "snap-0001-abcdefghij")
@@ -1073,15 +1122,26 @@ def test_failed_restore_upload_leaves_the_current_snapshot(world: World) -> None
         if generation_of_name(item.name) is not None
     }
     world.fake.lose_create_response = True
-    world.fake.apply_lost_create = False
+    world.fake.apply_lost_create = applied
+    world.fake.hide_created = True
     failed = world.session.restore_backup(older.key)
     _quiet(failed)
     assert "not confirmed" in failed.message or "left in place" in failed.message
     assert world.session.generation == 2
-    assert world.session.dirty is False
+    assert failed.confirmation_pending and world.session.dirty
     assert world.session.store is not None
-    assert world.session.store.income[0].amount == Decimal("22")
-    assert len(_snapshots(world.fake)) == 2
+    assert world.session.store.income[0].amount == Decimal("11")
+    assert len(_snapshots(world.fake)) == 2 + int(applied)
+    assert world.session.poll().confirmation_pending
+    with pytest.raises(SessionError):
+        world.session.store.delete_record(1)
+    saved = world.session.save()
+    assert saved.generation == 3 and not saved.dirty and not saved.confirmation_pending
+    creates = [call["body"]["id"] for call in world.fake.calls if call["method"] == "create"]
+    assert len(creates) == (1 if applied else 2)
+    assert len(set(creates)) == 1
+    assert decode_lock(_locks(world.fake)[0].content).snapshot_id == creates[0]
+    assert decrypt(world.fake.files[creates[0]].content, PASSPHRASE).plaintext == first.to_json_bytes()
     for file_id, (content, trashed, name) in before.items():
         item = world.fake.files[file_id]
         assert item.content == content

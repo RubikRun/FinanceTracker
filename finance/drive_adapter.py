@@ -269,12 +269,16 @@ class DriveAdapter(Protocol):
     def download(self, file_id: str) -> bytes:
         """Download one guarded file by id."""
 
+    def reserve_snapshot_id(self) -> str:
+        """Reserve a Drive file ID for an idempotent snapshot upload."""
+
     def upload_snapshot(
         self,
         generation: int,
         content: bytes,
         *,
         random_id: str | None = None,
+        file_id: str | None = None,
         when: datetime | None = None,
     ) -> UploadedFile:
         """Upload a new snapshot, then confirm that file id."""
@@ -450,12 +454,25 @@ class GoogleDriveAdapter:
     def download(self, file_id: str) -> bytes:
         return self._call(self._download, file_id)
 
+    def reserve_snapshot_id(self) -> str:
+        return self._call(self._reserve_snapshot_id)
+
+    def _reserve_snapshot_id(self) -> str:
+        response = self._execute_retrying(
+            lambda: self._files().generateIds(count=1, space="drive", fields="ids")
+        )
+        ids = response.get("ids") if isinstance(response, dict) else None
+        if not isinstance(ids, list) or len(ids) != 1 or not is_drive_item_id(ids[0]):
+            raise DriveError("Drive did not reserve a snapshot file ID.")
+        return ids[0]
+
     def upload_snapshot(
         self,
         generation: int,
         content: bytes,
         *,
         random_id: str | None = None,
+        file_id: str | None = None,
         when: datetime | None = None,
     ) -> UploadedFile:
         name = snapshot_name(
@@ -463,7 +480,7 @@ class GoogleDriveAdapter:
             when or _utc_now(),
             random_id or secrets.token_hex(6),
         )
-        return self._call(self._upload_named, name, content)
+        return self._call(self._upload_named, name, content, file_id)
 
     def create_lock(self, content: bytes) -> UploadedFile:
         return self._call(self._create_lock, content)
@@ -637,7 +654,7 @@ class GoogleDriveAdapter:
             page_token = token
         raise DriveError("This folder has too many matching files to list in one pass.")
 
-    def _upload_named(self, name: str, content: bytes) -> UploadedFile:
+    def _upload_named(self, name: str, content: bytes, reserved_id: str | None = None) -> UploadedFile:
         _check_content(content)
         if not is_app_file_name(name):
             raise DriveError(
@@ -649,24 +666,33 @@ class GoogleDriveAdapter:
             mimetype="application/octet-stream",
             resumable=False,
         )
+        body = {"name": name, "parents": [self._folder_id]}
+        if reserved_id is not None:
+            if not is_drive_item_id(reserved_id):
+                raise DriveError("Invalid reserved snapshot file ID.")
+            body["id"] = reserved_id
         try:
             response = self._execute_once(
                 self._files().create(
-                    body={"name": name, "parents": [self._folder_id]},
+                    body=body,
                     media_body=media,
                     fields=FILE_FIELDS,
                     supportsAllDrives=True,
                 )
             )
         except DriveUnavailable:
+            if reserved_id is not None:
+                raise DriveUploadUncertain(_unconfirmed_with_id(reserved_id), reserved_id) from None
             raise DriveUploadUncertain(_UNCONFIRMED_NO_ID) from None
         raw_id = response.get("id") if isinstance(response, dict) else None
+        if reserved_id is not None and raw_id != reserved_id:
+            raise DriveUploadUncertain(_unconfirmed_with_id(reserved_id), reserved_id)
         if not isinstance(raw_id, str) or not is_drive_item_id(raw_id):
             raise DriveUploadUncertain(_UNCONFIRMED_NO_ID)
         file_id = raw_id
         try:
             confirmed = self._get_guarded(file_id)
-        except (DriveUnavailable, DrivePermissionError):
+        except DriveError:
             raise DriveUploadUncertain(_unconfirmed_with_id(file_id), file_id=file_id) from None
         if confirmed.name != name or self._folder_id not in confirmed.parents:
             raise DriveUploadUncertain(
@@ -676,7 +702,7 @@ class GoogleDriveAdapter:
             )
         try:
             listing = self._list_for_generation((file_id,), {file_id: confirmed})
-        except DriveUnavailable:
+        except DriveError:
             raise DriveUploadUncertain(
                 f"The new file {file_id} was read back by id, but the folder listing did not finish. "
                 "The file was left in place. Nothing was trashed or replaced.",
@@ -932,7 +958,7 @@ def _check_content(content: object) -> None:
 
 def _unconfirmed_with_id(file_id: str) -> str:
     return (
-        f"The upload returned file id {file_id}, but reading it back did not finish. "
+        f"The upload for file id {file_id} could not be verified. "
         "It was not confirmed. Nothing was trashed or replaced."
     )
 

@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -41,8 +42,11 @@ from .drive_adapter import (
     DriveAdapter,
     DriveError,
     DriveFile,
+    DriveItemNotFound,
     DriveUnavailable,
     DriveUploadUncertain,
+    GenerationListing,
+    UploadedFile,
     classify_generation,
     generation_of_name,
     snapshot_order,
@@ -148,6 +152,16 @@ class SaveResult:
             f"SaveResult(outcome={self.outcome!r}, generation={self.generation!r}, "
             f"file_id={self.file_id!r})"
         )
+
+
+@dataclass(frozen=True, repr=False)
+class _PendingUpload:
+    file_id: str
+    random_id: str
+    document: bytes
+    envelope: bytes
+    metadata: SnapshotMetadata
+    previous_id: str | None
 
 
 @dataclass(frozen=True, repr=False)
@@ -618,6 +632,7 @@ class SnapshotRepository:
         self._base_file: DriveFile | None = None
         self._base_conflicts: tuple[str, ...] = ()
         self._pending_publication: _VerifiedSave | None = None
+        self._pending_upload: _PendingUpload | None = None
         self._committed: bytes | None = None
         self._session_ids: list[str] = []
         self._ignored_ids: set[str] = set()
@@ -632,6 +647,10 @@ class SnapshotRepository:
         self._hold = None
         try:
             files, saved_id = self._current_files()
+            if self._pending_upload is not None:
+                found = self._find_pending(self._pending_upload)
+                if found is not None and all(f.file_id != found.file_id for f in files):
+                    files = (*files, found)
         except DriveError as exc:
             return self._unavailable(exc)
         snapshots = _snapshot_files(files)
@@ -640,6 +659,7 @@ class SnapshotRepository:
             self._base_file = None
             self._base_conflicts = ()
             self._pending_publication = None
+            self._pending_upload = None
             self._committed = None
             return LoadResult(
                 outcome=OUTCOME_EMPTY,
@@ -696,6 +716,7 @@ class SnapshotRepository:
             conflicts = _same_generation(ordered, item.generation)
             self._base_conflicts = conflicts
             self._pending_publication = None
+            self._pending_upload = None
             message = f"Opened generation {item.generation}."
             if conflicts:
                 message = (
@@ -735,6 +756,16 @@ class SnapshotRepository:
         """Generation last loaded or saved. Zero means no snapshot has been accepted."""
         return (self._base_file.generation or 0) if self._base_file else 0
 
+    @property
+    def confirmation_pending(self) -> bool:
+        return self._pending_upload is not None or self._pending_publication is not None
+
+    def _find_pending(self, attempt: _PendingUpload) -> DriveFile | None:
+        try:
+            return self._drive.find_app_file(attempt.file_id)
+        except DriveItemNotFound:
+            return None
+
     def newest_generation(self) -> int:
         """Newest generation in the folder listing. Zero when the folder has none."""
         files, _ = self._current_files(self._session_ids)
@@ -757,10 +788,12 @@ class SnapshotRepository:
         if not self._ready:
             return _failed(_NOT_READY, choices=())
         try:
-            return self._save(store)
-        except DriveUploadUncertain as exc:
-            return _failed(str(exc), choices=_FAILED_CHOICES)
-        except (DriveError, LockError, SnapshotError) as exc:
+            result = self._save(store)
+            if result.adopted and self._committed != store.to_json_bytes():
+                # A retry finished confirming an earlier version of this store.
+                return self._save(store)
+            return result
+        except (DriveError, LockError, SnapshotError, OSError) as exc:
             return _failed(str(exc), choices=_FAILED_CHOICES)
 
     def describe(self) -> tuple[SnapshotDescription, ...]:
@@ -899,24 +932,56 @@ class SnapshotRepository:
             )
         return None
 
-    def _save(self, store: FinanceStore) -> SaveResult:
-        files, previous_id = self._current_files(self._session_ids)
-        self._refresh_changed(files)
-        current = self._newest_file(files)
-        document = store.to_json_bytes()
+    def confirm_existing(self) -> SaveResult | None:
+        """Finish a pending upload by ID without creating or re-sending a file."""
+        if not self.confirmation_pending:
+            return None
+        files, _ = self._current_files(self._session_ids)
+        return self._confirm_existing(files)
+
+    def _confirm_existing(self, files: Sequence[DriveFile]) -> SaveResult | None:
         pending = self._pending_publication
         if (
             pending is not None
-            and _same_snapshot(pending.file, current)
+            and _same_snapshot(pending.file, self._newest_file(files))
             and set(self._conflict_ids(files, pending.file.generation)) == set(pending.result.conflict_file_ids)
         ):
-            result = self._finish_save(pending, files, self._now())
-            if document == pending.document:
-                return result
-            previous_id = pending.file.file_id
+            return self._finish_save(pending, files, self._now())
+        attempt = self._pending_upload
+        if attempt is None:
+            return None
+        found = self._find_pending(attempt)
+        if found is None:
+            return None
+        # A listing can lag behind the direct read by ID.
+        files = tuple(f for f in files if f.file_id != found.file_id) + (found,)
+        newest = self._newest_file(files)
+        if newest is None or newest.generation != attempt.metadata.generation:
+            return None
+        return self._confirm_upload(attempt, UploadedFile(found, GenerationListing(files, ())))
+
+    def _save(self, store: FinanceStore) -> SaveResult:
+        files, previous_id = self._current_files(self._session_ids)
+        self._refresh_changed(files)
+        if self.confirmation_pending:
+            confirmed = self._confirm_existing(files)
+            if confirmed is not None:
+                return confirmed
         base = self.base_generation()
+        current = self._newest_file(files)
+        document = store.to_json_bytes()
+        attempt = self._pending_upload
         if not self._matches_base(current, files):
             remote = (current.generation or 0) if current else 0
+            if self.confirmation_pending:
+                return SaveResult(
+                    outcome=OUTCOME_REFUSED,
+                    message="Drive has a different current snapshot. This retry uploaded nothing. "
+                    "Reload to inspect the Drive copy.",
+                    remote_generation=remote,
+                    base_generation=base,
+                    choices=_REFUSED_CHOICES,
+                )
             reason = f"Drive has a different or conflicting snapshot for generation {base}."
             if remote != base:
                 reason = (
@@ -935,7 +1000,7 @@ class SnapshotRepository:
                 remote_generation=remote,
                 choices=_REFUSED_CHOICES,
             )
-        if self._committed is not None and document == self._committed:
+        if not self.confirmation_pending and document == self._committed:
             return SaveResult(
                 outcome=OUTCOME_UNCHANGED,
                 message=_UNCHANGED,
@@ -945,13 +1010,36 @@ class SnapshotRepository:
             )
         if base >= _MAX_GENERATION:
             return _failed(_EXHAUSTED)
-        generation = base + 1
-        when = self._now()
-        metadata = _metadata_for(document, generation, when)
-        envelope = encrypt(document, self._passphrase, metadata)
-        uploaded = self._drive.upload_snapshot(generation, envelope, when=when)
+        if attempt is None:
+            metadata = _metadata_for(document, base + 1, self._now())
+            attempt = _PendingUpload(
+                file_id=self._drive.reserve_snapshot_id(),
+                random_id=secrets.token_hex(6),
+                document=document,
+                envelope=encrypt(document, self._passphrase, metadata),
+                metadata=metadata,
+                previous_id=previous_id,
+            )
+        try:
+            uploaded = self._drive.upload_snapshot(
+                attempt.metadata.generation,
+                attempt.envelope,
+                when=attempt.metadata.created_at_utc,
+                random_id=attempt.random_id,
+                file_id=attempt.file_id,
+            )
+        except DriveUploadUncertain:
+            self._pending_upload = attempt
+            raise
+        self._pending_upload = attempt
+        return self._confirm_upload(attempt, uploaded)
+
+    def _confirm_upload(self, attempt: _PendingUpload, uploaded: UploadedFile) -> SaveResult:
+        metadata = attempt.metadata
+        generation = metadata.generation
+        document = attempt.document
+        base = self.base_generation()
         file_id = uploaded.file.file_id
-        self._remember_session(file_id)
         try:
             downloaded = self._drive.download(file_id)
         except DriveError as exc:
@@ -960,7 +1048,11 @@ class SnapshotRepository:
             opened = self._verify_upload(uploaded.file, downloaded, document, metadata)
         except (CryptoError, _InvalidSnapshot) as exc:
             reason = _DECRYPT_FAILED if isinstance(exc, CryptoError) else str(exc)
-            self._ignore(uploaded.file, reason)
+            item = self._drive.find_app_file(file_id)
+            if item is None or hashlib.md5(downloaded).hexdigest() != item.md5_checksum:
+                return _failed(reason, file_id=file_id, choices=_FAILED_CHOICES)
+            self._pending_upload = None
+            self._ignore(item, reason)
             return _failed(
                 reason,
                 generation=generation,
@@ -990,6 +1082,8 @@ class SnapshotRepository:
         self._ignored_ids.discard(file_id)
         self._cache.remember_verified(uploaded.file, opened.metadata)
         self._copies.write(uploaded.file.name, downloaded)
+        self._remember_session(file_id)
+        self._pending_upload = None
         result = SaveResult(
             outcome=outcome,
             message=message,
@@ -1014,9 +1108,9 @@ class SnapshotRepository:
                 choices=(CHOICE_RELOAD_DISCARD,),
             )
             return result
-        verified = _VerifiedSave(uploaded.file, document, previous_id, result)
+        verified = _VerifiedSave(uploaded.file, document, attempt.previous_id, result)
         self._pending_publication = verified
-        return self._finish_save(verified, uploaded.listing.files, when)
+        return self._finish_save(verified, uploaded.listing.files, metadata.created_at_utc)
 
     def _finish_save(
         self, verified: _VerifiedSave, files: Sequence[DriveFile], when: datetime

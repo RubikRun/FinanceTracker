@@ -29,5 +29,5 @@ FinanceTracker is a Python/PySide6 desktop app for Boris and Milena's household 
 ## Follow-up from the handoff
 
 - Test startup with a slow or disconnected network. Save and session jobs use workers, but initial Google authorization and the first folder lookup wait on the Qt thread in `ui/cloud_startup.py`.
-- If Drive accepts an upload and the read-back fails, the save remains unsaved in the GUI. A retry can hit the newer-generation guard. Reopening can recover the uploaded copy. A fake-Drive reproduction confirmed this sequence. A future retry improvement should verify the existing upload before attempting a new generation.
+- An interrupted snapshot save or restore keeps its reserved Drive ID in the open session. Retry verifies an existing upload or resends the same encrypted bytes with that ID. Close and reload can confirm an upload that already exists.
 - For the future CLI, `FinanceSession.open_with_passphrase()` tries to acquire the editing lock after loading. A read-only CLI command needs a shared session entry point that skips acquisition. Reuse the core recovery and lock APIs, and extract shared input validation from the GUI when implementing parity.

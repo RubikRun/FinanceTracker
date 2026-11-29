@@ -183,6 +183,8 @@ class FakeDrive:
             raise TimeoutError("the test did not release the Drive call")
 
     def _dispatch(self, method: str, kwargs: dict) -> object:
+        if method == "generateIds":
+            return {"ids": [self._new_id()]}
         if method == "list":
             return self._list(kwargs)
         if method == "get":
@@ -277,8 +279,11 @@ class FakeDrive:
         if not isinstance(content, bytes):
             content = b""
         parents = body.get("parents") or []
+        file_id = body.get("id") or self._new_id()
+        if file_id in self.files:
+            raise http_error(409, "conflict", "file already exists")
         item = self.add(
-            self._new_id(),
+            file_id,
             str(body.get("name", "")),
             parents=tuple(parent for parent in parents if isinstance(parent, str)),
             content=content,
@@ -382,6 +387,9 @@ class _Files:
 
     def list(self, **kwargs: object) -> _Request:
         return _Request(self._drive, "list", kwargs)
+
+    def generateIds(self, **kwargs: object) -> _Request:
+        return _Request(self._drive, "generateIds", kwargs)
 
     def get(self, **kwargs: object) -> _Request:
         return _Request(self._drive, "get", kwargs)

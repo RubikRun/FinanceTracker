@@ -42,6 +42,17 @@ def _status(mode: str, **kwargs) -> SessionStatus:
     return SessionStatus(mode=mode, message=message, can_edit=can_edit, **kwargs)
 
 
+def test_unconfirmed_save_offers_verification_and_explains_closing() -> None:
+    status = _status(MODE_EDITABLE, dirty=True, confirmation_pending=True)
+    view = cloud_view(status, saving=False)
+    assert view.title == "Save unconfirmed"
+    assert view.action_id == ACTION_RETRY and not view.edits_offered
+    _, message, options = close_prompt(status, saving=False, busy=False)
+    assert "remain on Drive" in message
+    assert dict(options)[CLOSE_DISCARD] == "Close without confirmation"
+    assert dict(unsaved_prompt(status)[2])[CHOICE_RELOAD_DISCARD] == "Show the Drive copy"
+
+
 def test_editable_saved_paused_offline_and_access_lost() -> None:
     saved = cloud_view(_status(MODE_EDITABLE, message="The lock is held."), saving=False)
     assert saved.title == "Connected — saved"

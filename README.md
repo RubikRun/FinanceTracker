@@ -432,7 +432,7 @@ The echo should print nothing.
 7. Run `python main.py` on the Mac. Enter the same passphrase. Expected: the Windows data opens. The empty-dataset question should not appear. If it does, cancel and check the folder id and the Editor share.
 8. Use the two computers one after another, at least a minute apart. Add a record on one, close the window, and open the other. The new record should be there. While one window is open and not paused, the other should be read-only.
 
-If verification is interrupted, keep the original and backup. Drive may already have received the encrypted upload. Reopen the same folder with the same passphrase and check whether generation 1 opens. If Drive is still empty, retry the import. An existing valid lock file is reused.
+If verification is interrupted, keep the original and backup. In the open window, **Save unconfirmed** means Drive may already have received the change. **Verify and retry** checks the reserved file ID and finishes saving that same snapshot. This also applies when restoring a backup. Closing without confirmation leaves any uploaded change on Drive. If the window has already closed, reopen the same folder with the same passphrase and check whether generation 1 opens before retrying the import.
 
 ## Changing categories, currency or people
 
