@@ -2,8 +2,9 @@
 
 ``finance.session`` calls this module. The GUI does not call it directly.
 Nothing here writes the plaintext finance file. A snapshot is canonical JSON bytes,
-encrypted, uploaded as a new file, then downloaded by that file id. It counts
-only after the decrypted bytes match the bytes that were encrypted.
+encrypted, uploaded as a new file, then downloaded by that file id. A sync
+session verifies the decrypted bytes and publishes the ID in the editing lock
+before reporting a successful save.
 
 Retention keeps the 20 newest known-valid snapshots and the newest known-valid
 snapshot of each of the last 30 UTC days, and it never leaves fewer than 5
@@ -44,7 +45,9 @@ from .drive_adapter import (
     DriveUploadUncertain,
     classify_generation,
     generation_of_name,
+    snapshot_order,
 )
+from .lock import LockError, LockSession
 from .profile import encrypted_snapshots_dir, known_valid_cache_path
 from .store import FinanceStore
 
@@ -145,6 +148,14 @@ class SaveResult:
             f"SaveResult(outcome={self.outcome!r}, generation={self.generation!r}, "
             f"file_id={self.file_id!r})"
         )
+
+
+@dataclass(frozen=True, repr=False)
+class _VerifiedSave:
+    file: DriveFile
+    document: bytes
+    previous_snapshot_id: str | None
+    result: SaveResult
 
 
 @dataclass(frozen=True)
@@ -591,18 +602,22 @@ class SnapshotRepository:
         local_dir: Path | None = None,
         memory_path: Path | None = None,
         clock: Callable[[], datetime] | None = None,
+        lock: LockSession | None = None,
     ) -> None:
         if not isinstance(passphrase, str) or passphrase == "":
             raise SnapshotError("A passphrase is required.")
         self._drive = drive
         self._passphrase = passphrase
         self._clock = clock
+        self._lock = lock
         local = local_dir or encrypted_snapshots_dir()
         self._cache = KnownValidCache(cache_path or known_valid_cache_path())
         self._copies = LocalEncryptedCopies(local)
         self._memory_path = memory_path or (local.parent / "snapshot-memory.json")
         self._ready = False
-        self._base_generation = 0
+        self._base_file: DriveFile | None = None
+        self._base_conflicts: tuple[str, ...] = ()
+        self._pending_publication: _VerifiedSave | None = None
         self._committed: bytes | None = None
         self._session_ids: list[str] = []
         self._ignored_ids: set[str] = set()
@@ -616,13 +631,15 @@ class SnapshotRepository:
         """
         self._hold = None
         try:
-            listing = self._drive.list_for_generation(())
+            files, saved_id = self._current_files()
         except DriveError as exc:
             return self._unavailable(exc)
-        snapshots = _snapshot_files(listing.files)
+        snapshots = _snapshot_files(files)
         if not snapshots:
             self._ready = True
-            self._base_generation = 0
+            self._base_file = None
+            self._base_conflicts = ()
+            self._pending_publication = None
             self._committed = None
             return LoadResult(
                 outcome=OUTCOME_EMPTY,
@@ -630,7 +647,7 @@ class SnapshotRepository:
                 base_generation=0,
                 local_copy_names=self._copies.names(),
             )
-        ordered = sorted(snapshots, key=_load_order)
+        ordered = sorted(snapshots, key=snapshot_order)
         skipped: list[SkippedSnapshot] = []
         decrypt_failures: list[DriveFile] = []
         for item in ordered:
@@ -643,7 +660,9 @@ class SnapshotRepository:
                 header = read_unverified_metadata(envelope)
             except DriveUnavailable as exc:
                 return self._unavailable(exc)
-            except DriveError:
+            except DriveError as exc:
+                if item.file_id == saved_id:
+                    return self._unavailable(exc)
                 skipped.append(_skipped(item, _MALFORMED))
                 continue
             except CryptoError:
@@ -672,9 +691,11 @@ class SnapshotRepository:
             self._cache.remember_verified(item, decrypted.metadata)
             self._copies.write(item.name, envelope)
             self._ready = True
-            self._base_generation = item.generation or 0
+            self._base_file = item
             self._committed = decrypted.plaintext
             conflicts = _same_generation(ordered, item.generation)
+            self._base_conflicts = conflicts
+            self._pending_publication = None
             message = f"Opened generation {item.generation}."
             if conflicts:
                 message = (
@@ -685,7 +706,7 @@ class SnapshotRepository:
                 outcome=OUTCOME_LOADED,
                 message=message,
                 store=store,
-                base_generation=self._base_generation,
+                base_generation=self.base_generation(),
                 file_id=item.file_id,
                 generation=item.generation,
                 metadata=decrypted.metadata,
@@ -712,12 +733,20 @@ class SnapshotRepository:
 
     def base_generation(self) -> int:
         """Generation last loaded or saved. Zero means no snapshot has been accepted."""
-        return self._base_generation
+        return (self._base_file.generation or 0) if self._base_file else 0
 
     def newest_generation(self) -> int:
         """Newest generation in the folder listing. Zero when the folder has none."""
-        listing = self._drive.list_for_generation(tuple(self._session_ids))
-        return self._newest_generation(listing.files)
+        files, _ = self._current_files(self._session_ids)
+        newest = self._newest_file(files)
+        return (newest.generation or 0) if newest else 0
+
+    def base_is_current(self) -> bool:
+        """Compare the loaded snapshot with the exact file a new editor would open."""
+        if not self._ready:
+            return False
+        files, _ = self._current_files(self._session_ids)
+        return self._matches_base(self._newest_file(files), files)
 
     def save(self, store: FinanceStore) -> SaveResult:
         """Upload a new generation when the document changed and the base still matches."""
@@ -731,14 +760,14 @@ class SnapshotRepository:
             return self._save(store)
         except DriveUploadUncertain as exc:
             return _failed(str(exc), choices=_FAILED_CHOICES)
-        except (DriveError, SnapshotError) as exc:
+        except (DriveError, LockError, SnapshotError) as exc:
             return _failed(str(exc), choices=_FAILED_CHOICES)
 
     def describe(self) -> tuple[SnapshotDescription, ...]:
         """List snapshots from headers and the cache. This does not decrypt."""
-        listing = self._drive.list_for_generation(())
+        files, _ = self._current_files()
         described: list[SnapshotDescription] = []
-        for item in _snapshot_files(listing.files):
+        for item in _snapshot_files(files):
             described.append(self._describe_one(item))
         described.sort(key=lambda item: item.generation or 0, reverse=True)
         return _with_conflicts(described)
@@ -765,9 +794,12 @@ class SnapshotRepository:
         """
         source, ident = _split_recovery_key(key)
         if source == SOURCE_DRIVE:
-            listing = self._drive.list_for_generation(())
+            try:
+                files, _ = self._current_files()
+            except DriveError as exc:
+                raise SnapshotError(str(exc)) from None
             matches = [
-                item for item in _snapshot_files(listing.files) if item.file_id == ident
+                item for item in _snapshot_files(files) if item.file_id == ident
             ]
             if len(matches) != 1:
                 raise SnapshotError(
@@ -868,35 +900,52 @@ class SnapshotRepository:
         return None
 
     def _save(self, store: FinanceStore) -> SaveResult:
-        listing = self._drive.list_for_generation(tuple(self._session_ids))
-        self._refresh_changed(listing.files)
-        remote = self._newest_generation(listing.files)
-        if remote != self._base_generation:
+        files, previous_id = self._current_files(self._session_ids)
+        self._refresh_changed(files)
+        current = self._newest_file(files)
+        document = store.to_json_bytes()
+        pending = self._pending_publication
+        if (
+            pending is not None
+            and _same_snapshot(pending.file, current)
+            and set(self._conflict_ids(files, pending.file.generation)) == set(pending.result.conflict_file_ids)
+        ):
+            result = self._finish_save(pending, files, self._now())
+            if document == pending.document:
+                return result
+            previous_id = pending.file.file_id
+        base = self.base_generation()
+        if not self._matches_base(current, files):
+            remote = (current.generation or 0) if current else 0
+            reason = f"Drive has a different or conflicting snapshot for generation {base}."
+            if remote != base:
+                reason = (
+                    f"The newest snapshot in Drive is generation {remote}, "
+                    f"and this session is based on generation {base}."
+                )
             return SaveResult(
                 outcome=OUTCOME_REFUSED,
                 message=(
-                    f"The newest snapshot in Drive is generation {remote}, "
-                    f"and this session is based on generation {self._base_generation}. "
+                    f"{reason} "
                     "The save was not uploaded. The change is still here. "
                     "Reload discards it and shows the Drive copy. "
                     "Keep and retry tries this save again after you have looked."
                 ),
-                base_generation=self._base_generation,
+                base_generation=base,
                 remote_generation=remote,
                 choices=_REFUSED_CHOICES,
             )
-        document = store.to_json_bytes()
         if self._committed is not None and document == self._committed:
             return SaveResult(
                 outcome=OUTCOME_UNCHANGED,
                 message=_UNCHANGED,
-                generation=self._base_generation,
-                base_generation=self._base_generation,
+                generation=base,
+                base_generation=base,
                 adopted=True,
             )
-        if self._base_generation >= _MAX_GENERATION:
+        if base >= _MAX_GENERATION:
             return _failed(_EXHAUSTED)
-        generation = self._base_generation + 1
+        generation = base + 1
         when = self._now()
         metadata = _metadata_for(document, generation, when)
         envelope = encrypt(document, self._passphrase, metadata)
@@ -941,34 +990,45 @@ class SnapshotRepository:
         self._ignored_ids.discard(file_id)
         self._cache.remember_verified(uploaded.file, opened.metadata)
         self._copies.write(uploaded.file.name, downloaded)
-        prune = self._prune(uploaded.listing.files, now=when, protected=file_id)
-        if adopted:
-            self._base_generation = generation
-            self._committed = document
         result = SaveResult(
             outcome=outcome,
             message=message,
             generation=generation,
             file_id=file_id,
-            base_generation=self._base_generation,
+            base_generation=generation if adopted else base,
             current_file_id=current_id,
             conflict_file_ids=conflict_ids,
-            prune=prune,
             included_by_get=uploaded.listing.included_by_get,
             adopted=adopted,
             choices=(CHOICE_RELOAD_DISCARD,) if outcome == OUTCOME_CONFLICT and not adopted else (),
         )
-        if outcome == OUTCOME_CONFLICT and not adopted:
+        if not adopted:
             self._hold = SaveResult(
                 outcome=OUTCOME_CONFLICT,
                 message=_CONFLICT_HELD,
                 generation=generation,
                 file_id=file_id,
-                base_generation=self._base_generation,
+                base_generation=base,
                 current_file_id=current_id,
                 conflict_file_ids=conflict_ids,
                 choices=(CHOICE_RELOAD_DISCARD,),
             )
+            return result
+        verified = _VerifiedSave(uploaded.file, document, previous_id, result)
+        self._pending_publication = verified
+        return self._finish_save(verified, uploaded.listing.files, when)
+
+    def _finish_save(
+        self, verified: _VerifiedSave, files: Sequence[DriveFile], when: datetime
+    ) -> SaveResult:
+        if self._lock is not None:
+            self._lock.publish_snapshot(verified.previous_snapshot_id, verified.file.file_id)
+        self._base_file = verified.file
+        self._base_conflicts = verified.result.conflict_file_ids
+        self._committed = verified.document
+        self._pending_publication = None
+        prune = self._prune(files, now=when, protected=verified.file.file_id)
+        result = replace(verified.result, prune=prune)
         if prune and any(action.status == "failed" for action in prune):
             result = replace(
                 result,
@@ -1189,17 +1249,33 @@ class SnapshotRepository:
     def _ignored(self, item: DriveFile) -> bool:
         return item.file_id in self._ignored_ids or self._cache.invalid(item) is not None
 
-    def _newest_generation(self, files: Sequence[DriveFile]) -> int:
-        generations = [
-            item.generation
-            for item in _snapshot_files(files)
-            if item.generation is not None and not self._ignored(item)
-        ]
-        if not generations:
-            return 0
-        return max(generations)
+    def _current_files(
+        self, known_ids: Sequence[str] = ()
+    ) -> tuple[tuple[DriveFile, ...], str | None]:
+        files = self._drive.list_for_generation(known_ids).files
+        snapshot_id = self._lock.saved_snapshot_id(files) if self._lock is not None else None
+        if snapshot_id is not None:
+            saved = next((item for item in files if item.file_id == snapshot_id), None)
+            if saved is None:
+                saved = self._drive.find_app_file(snapshot_id)
+                if saved is not None:
+                    files = (*files, saved)
+            if saved is not None and saved.generation is None:
+                raise DriveError("The shared lock does not point to a snapshot in this folder.")
+        return files, snapshot_id
 
-    def _conflict_ids(self, files: Sequence[DriveFile], generation: int) -> tuple[str, ...]:
+    def _newest_file(self, files: Sequence[DriveFile]) -> DriveFile | None:
+        candidates = (item for item in _snapshot_files(files) if not self._ignored(item))
+        return min(candidates, key=snapshot_order, default=None)
+
+    def _matches_base(self, current: DriveFile | None, files: Sequence[DriveFile]) -> bool:
+        if self._base_file is None or current is None:
+            return self._base_file is current
+        return _same_snapshot(self._base_file, current) and set(
+            self._conflict_ids(files, current.generation)
+        ).issubset(self._base_conflicts)
+
+    def _conflict_ids(self, files: Sequence[DriveFile], generation: int | None) -> tuple[str, ...]:
         matches = [
             item.file_id
             for item in _snapshot_files(files)
@@ -1214,13 +1290,11 @@ def _snapshot_files(files: Sequence[DriveFile]) -> list[DriveFile]:
     return [item for item in files if item.generation is not None and not item.trashed]
 
 
-def _load_order(item: DriveFile) -> tuple:
-    """Higher generation first. Within one generation, the earlier Drive time wins."""
-    return (
-        -(item.generation or 0),
-        item.created_time,
-        _random_id(item.name),
-        item.file_id,
+def _same_snapshot(base: DriveFile, current: DriveFile | None) -> bool:
+    return current is not None and (
+        base.file_id == current.file_id
+        and base.generation == current.generation
+        and base.md5_checksum == current.md5_checksum
     )
 
 

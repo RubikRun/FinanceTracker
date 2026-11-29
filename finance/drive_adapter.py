@@ -106,7 +106,7 @@ _LIST_ATTEMPTS = 4
 _SNAPSHOT_NAME = re.compile(
     r"^finance_snapshot_g(?P<generation>[0-9]{6})_"
     r"[0-9]{8}T[0-9]{6}Z_"
-    r"[0-9a-f]{12}\.enc$"
+    r"(?P<random_id>[0-9a-f]{12})\.enc$"
 )
 _RANDOM_ID = re.compile(r"^[0-9a-f]{12}$")
 _REASON = re.compile(r"^[A-Za-z][A-Za-z0-9]{0,63}$")
@@ -140,6 +140,10 @@ class DriveAuthError(DriveError):
 
 class DrivePermissionError(DriveError):
     """This account cannot see or change that Drive item."""
+
+
+class DriveItemNotFound(DrivePermissionError):
+    """Drive could not find the item for this account."""
 
 
 class DriveUnavailable(DriveError):
@@ -259,6 +263,9 @@ class DriveAdapter(Protocol):
     def list_for_generation(self, known_ids: Sequence[str] = ()) -> GenerationListing:
         """List, retry while a known id is missing, then union those ids."""
 
+    def find_app_file(self, file_id: str) -> DriveFile | None:
+        """Read guarded metadata by ID. A confirmed trashed file is absent."""
+
     def download(self, file_id: str) -> bytes:
         """Download one guarded file by id."""
 
@@ -335,6 +342,13 @@ def is_app_file_name(name: object) -> bool:
     return bool(name[len(SNAPSHOT_PREFIX) : -len(".enc")])
 
 
+def snapshot_order(item: DriveFile) -> tuple:
+    """Newest generation first, then earliest creation, random ID and Drive ID."""
+    match = _SNAPSHOT_NAME.fullmatch(item.name)
+    random_id = match.group("random_id") if match else ""
+    return (-(item.generation or 0), item.created_time, random_id, item.file_id)
+
+
 def classify_generation(
     files: Sequence[DriveFile],
     generation: int,
@@ -347,7 +361,7 @@ def classify_generation(
         raise DriveError(
             f"Generation {generation} is not in the folder listing."
         )
-    ordered = sorted(matches, key=lambda item: (item.created_time, item.file_id))
+    ordered = sorted(matches, key=snapshot_order)
     return GenerationConflict(
         generation=generation,
         current=ordered[0],
@@ -429,6 +443,9 @@ class GoogleDriveAdapter:
 
     def list_for_generation(self, known_ids: Sequence[str] = ()) -> GenerationListing:
         return self._call(self._list_for_generation, tuple(known_ids), {})
+
+    def find_app_file(self, file_id: str) -> DriveFile | None:
+        return self._call(self._find_app_file, file_id)
 
     def download(self, file_id: str) -> bytes:
         return self._call(self._download, file_id)
@@ -780,6 +797,18 @@ class GoogleDriveAdapter:
         return TrashResult(file_id=file_id, trashed=True, skipped_not_owner=False)
 
     def _get_guarded(self, file_id: str) -> DriveFile:
+        item = self._get_metadata(file_id)
+        _require_operable(item, self._folder_id)
+        return item
+
+    def _find_app_file(self, file_id: str) -> DriveFile | None:
+        item = self._get_metadata(file_id)
+        if item.trashed:
+            return None
+        _require_operable(item, self._folder_id)
+        return item
+
+    def _get_metadata(self, file_id: str) -> DriveFile:
         if not is_drive_item_id(file_id):
             raise DriveError("A Drive file id was not usable.")
         self._ensure_folder()
@@ -791,7 +820,8 @@ class GoogleDriveAdapter:
             )
         )
         item = _parse_file(resource)
-        _require_operable(item, self._folder_id)
+        if item.file_id != file_id:
+            raise DriveError("Drive returned a different file ID than the one requested.")
         return item
 
     def _download_bytes(self, file_id: str) -> bytes:
@@ -1066,7 +1096,7 @@ def _map_http(exc: HttpError) -> DriveError:
             "Google Drive returned an error. Check the network and try again."
         )
     if status == 404:
-        return DrivePermissionError(
+        return DriveItemNotFound(
             "That Drive item was not found, or this Google account cannot see it."
         )
     if status == 403:

@@ -62,8 +62,6 @@ from .lock import (
     MODE_UNVERIFIED,
     LockSession,
     LockStatus,
-    blank_lock,
-    encode_lock,
 )
 from .profile import (
     ConfigError,
@@ -266,9 +264,9 @@ class FinanceSession:
         self._snapshot_id: str | None = None
         self._data_time: str | None = None
         self._skipped: tuple[SkippedSnapshot, ...] = ()
+        self._conflict = False
         self._legacy_notice = ""
         self._reviewed: LockStatus | None = None
-        self._block_message = ""
         self._closed = False
         self._mode = MODE_SETUP
         self._status = SessionStatus(
@@ -592,8 +590,8 @@ class FinanceSession:
             self._lock.set_dirty(False)
             return self._publish(
                 MODE_EDITABLE,
-                "Drive has a newer snapshot, so this restore was not uploaded. "
-                "The data on screen is unchanged.",
+                "The Drive snapshots changed while this window was open. "
+                "Review the current copy before restoring. The restore was not uploaded.",
                 can_edit=True,
                 choices=(CHOICE_RELOAD_DISCARD,),
             )
@@ -601,6 +599,8 @@ class FinanceSession:
         if not accepted:
             self._store = previous
             self._lock.set_dirty(False)
+            if not self._lock.status.can_edit:
+                return self._from_lock(self._lock.status)
             message = result.message
             if "left in place" not in message.lower() and "not trashed" not in message.lower():
                 message += " The previous snapshot was left in place."
@@ -765,13 +765,13 @@ class FinanceSession:
 
     def poll(self) -> SessionStatus:
         """Heartbeat, or release the lock when the session is idle and clean."""
-        if self._closed or self._lock is None:
+        if self._closed or self._lock is None or self._repo is None or self._store is None:
             return self._status
         self._sync_dirty()
         return self._from_lock(self._lock.poll())
 
     def resume(self) -> SessionStatus:
-        """Take the lock again after idle. Reload first when Drive has a newer generation."""
+        """Take the lock again after idle and refresh a changed snapshot."""
         if self._closed or self._lock is None:
             return self._status
         self._sync_dirty()
@@ -783,9 +783,7 @@ class FinanceSession:
                 choices=(CHOICE_RETRY_SAVE, CHOICE_DISCARD),
             )
         status = self._lock.resume()
-        if status.can_edit:
-            self._maybe_enable()
-        return self._from_lock(status)
+        return self._after_lock_attempt(status)
 
     def note_activity(self) -> None:
         """The GUI reports a key or a click. Idle release uses the next poll."""
@@ -822,19 +820,17 @@ class FinanceSession:
             return 0
         return self._repo.base_generation()
 
-    def newest_generation(self) -> int:
-        if self._repo is None:
-            return 0
-        return self._repo.newest_generation()
-
-    def reload(self) -> int:
-        """GenerationView hook used by the lock. Must not call back into the lock."""
-        if self._repo is None:
-            return 0
+    def reload_if_changed(self) -> bool:
+        """Recheck the loaded file after taking the lock, before enabling edits."""
+        if self._store is None or self._repo is None or self._repo.base_is_current():
+            return False
+        if self.dirty:
+            raise DriveError("The Drive snapshot changed. Your unsaved changes are still in this window.")
         loaded = self._repo.reload()
-        if loaded.outcome == OUTCOME_LOADED and loaded.store is not None:
-            self._adopt(loaded, notice=True)
-        return self.base_generation()
+        if loaded.outcome != OUTCOME_LOADED or loaded.store is None:
+            raise DriveError(loaded.message)
+        self._adopt(loaded, notice=True)
+        return True
 
     def _take_lock_after_load(self) -> SessionStatus:
         self._ensure_lock_session()
@@ -842,52 +838,15 @@ class FinanceSession:
         return self._after_lock_attempt(self._lock.start())
 
     def _after_lock_attempt(self, status: LockStatus) -> SessionStatus:
-        reloaded = False
-        if status.can_edit:
-            changed = self._reload_if_generation_changed()
-            if changed == "lost":
-                return self._publish(
-                    MODE_ACCESS_LOST,
-                    self._block_message,
-                    can_edit=False,
-                    choices=(CHOICE_TRY_AGAIN,),
-                )
-            reloaded = changed == "reloaded"
-            assert self._lock is not None
-            status = self._lock.status
-        if status.mode not in _LOCK_BLOCKED:
+        if status.mode not in (*_LOCK_BLOCKED, MODE_UNAVAILABLE):
             self._maybe_enable()
-        return self._from_lock(status, reloaded=reloaded)
-
-    def _reload_if_generation_changed(self) -> str:
-        if self._repo is None:
-            return "same"
-        try:
-            newest = self._repo.newest_generation()
-        except DriveError as exc:
-            self._block_message = str(exc)
-            return "lost"
-        if newest == self._repo.base_generation():
-            return "same"
-        try:
-            loaded = self._repo.reload()
-        except DriveError as exc:
-            self._block_message = str(exc)
-            return "lost"
-        if loaded.outcome != OUTCOME_LOADED or loaded.store is None:
-            self._block_message = loaded.message
-            return "lost"
-        self._adopt(loaded, notice=True)
-        return "reloaded"
+        return self._from_lock(status)
 
     def _install_local_dataset(self, source: FinanceStore) -> SessionStatus:
         """Create or reuse the lock, then upload ``source`` when the folder is still empty."""
-        ensured = self._ensure_lock_file()
-        if isinstance(ensured, SessionStatus):
-            return ensured
         self._ensure_lock_session()
         assert self._lock is not None and self._repo is not None
-        status = self._lock.start()
+        status = self._lock.create_missing_lock()
         if not status.can_edit:
             return self._from_lock(status)
         try:
@@ -941,12 +900,9 @@ class FinanceSession:
         backup: Path | None,
     ) -> SessionStatus:
         backup_text = None if backup is None else str(backup)
-        ensured = self._ensure_lock_file()
-        if isinstance(ensured, SessionStatus):
-            return self._with_backup(ensured, backup_text)
         self._ensure_lock_session()
         assert self._lock is not None
-        status = self._lock.start()
+        status = self._lock.create_missing_lock()
         if not status.can_edit:
             return self._with_backup(self._from_lock(status), backup_text)
         try:
@@ -1023,11 +979,14 @@ class FinanceSession:
                 self._generation = result.generation
             if result.adopted and (result.current_file_id or result.file_id):
                 self._snapshot_id = result.current_file_id or result.file_id
+                self._conflict = bool(result.conflict_file_ids)
             self._lock.set_dirty(False)
             self._maybe_enable()
             return self._publish(MODE_EDITABLE, result.message, can_edit=True, choices=result.choices)
         if self._lock is not None:
             self._lock.set_dirty(True)
+            if not self._lock.status.can_edit:
+                return self._from_lock(self._lock.status)
         choices = result.choices or (CHOICE_RETRY_SAVE, CHOICE_RELOAD_DISCARD)
         return self._publish(MODE_EDITABLE, result.message, can_edit=True, choices=choices)
 
@@ -1235,69 +1194,8 @@ class FinanceSession:
             return "malformed"
         return None
 
-    def _ensure_lock_file(self) -> str | SessionStatus:
-        try:
-            locks = self._lock_files()
-        except DriveError as exc:
-            return self._publish(
-                MODE_ACCESS_LOST, str(exc), can_edit=False, choices=(CHOICE_TRY_AGAIN,)
-            )
-        if len(locks) > 1:
-            return self._publish(
-                MODE_READ_ONLY,
-                "More than one lock file is in this folder. The owner of the extra file "
-                "must remove it in the Drive website. Nothing was uploaded.",
-                can_edit=False,
-                choices=(CHOICE_CANCEL,),
-            )
-        if len(locks) == 1:
-            self._remember_lock(locks[0].file_id)
-            return locks[0].file_id
-        try:
-            created = self._drive.create_lock(encode_lock(blank_lock()))
-        except DriveError as exc:
-            try:
-                locks = self._lock_files()
-            except DriveError:
-                return self._publish(
-                    MODE_ACCESS_LOST, str(exc), can_edit=False, choices=(CHOICE_TRY_AGAIN,)
-                )
-            if len(locks) == 1:
-                self._remember_lock(locks[0].file_id)
-                return locks[0].file_id
-            return self._publish(
-                MODE_ACCESS_LOST, str(exc), can_edit=False, choices=(CHOICE_TRY_AGAIN,)
-            )
-        self._remember_lock(created.file.file_id)
-        try:
-            locks = self._lock_files()
-        except DriveError as exc:
-            return self._publish(
-                MODE_ACCESS_LOST, str(exc), can_edit=False, choices=(CHOICE_TRY_AGAIN,)
-            )
-        ids = {item.file_id for item in locks}
-        if len(ids) > 1 or (ids and created.file.file_id not in ids):
-            return self._publish(
-                MODE_READ_ONLY,
-                "More than one lock file is in this folder. Nothing further was uploaded.",
-                can_edit=False,
-                choices=(CHOICE_CANCEL,),
-            )
-        return created.file.file_id
-
-    def _lock_files(self):
-        return [item for item in self._drive.list_children() if item.name == LOCK_FILE_NAME]
-
     def _remote_snapshot_count(self) -> int:
         return sum(1 for item in self._drive.list_children() if item.generation is not None)
-
-    def _remember_lock(self, file_id: str) -> None:
-        config = load_local_config()
-        if config.lock_file_id == file_id and config.drive_folder_id == self._folder_id:
-            return
-        config.drive_folder_id = self._folder_id
-        config.lock_file_id = file_id
-        save_local_config(config)
 
     def _maybe_enable(self) -> None:
         if self._repo is None:
@@ -1339,6 +1237,7 @@ class FinanceSession:
         save_local_config(config)
 
     def _new_repo(self, passphrase: str) -> SnapshotRepository:
+        self._ensure_lock_session()
         return SnapshotRepository(
             self._drive,
             passphrase,
@@ -1346,6 +1245,7 @@ class FinanceSession:
             local_dir=self._local_dir,
             memory_path=self._memory_path,
             clock=self._clock,
+            lock=self._lock,
         )
 
     def _adopt(self, loaded: LoadResult, *, notice: bool) -> None:
@@ -1358,6 +1258,7 @@ class FinanceSession:
         self._generation = loaded.generation
         self._snapshot_id = loaded.file_id
         self._skipped = loaded.skipped
+        self._conflict = bool(loaded.conflict_file_ids)
         if loaded.metadata is not None:
             self._data_time = _human_time(loaded.metadata.created_at_utc)
         self._legacy_notice = self._notice_for_legacy() if notice else ""
@@ -1442,6 +1343,8 @@ class FinanceSession:
             self._reviewed = None
         mode = _mode_for_lock(status)
         message = status.message
+        if self._conflict:
+            message += f" More than one snapshot uses generation {self._generation}. See Backups to review the copies."
         if (reloaded or status.reloaded) and "updated from the other computer" not in message:
             message += " The data was updated from the other computer."
         suffix = self._skipped_suffix()

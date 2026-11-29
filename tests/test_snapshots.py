@@ -593,6 +593,32 @@ def test_delayed_listing_still_treats_the_new_id_as_saved(session: Session) -> N
     assert saved.file_id in session.fake.files
 
 
+@pytest.mark.parametrize("days", [-1, 1], ids=["earlier-peer", "later-peer"])
+def test_newly_visible_same_generation_peer_blocks_the_next_save(session: Session, days: int) -> None:
+    session.repo.load_latest()
+    store = _store(session.root / "memory.json")
+    saved = session.repo.save(store)
+    assert saved.outcome == OUTCOME_SAVED
+    other = FinanceStore(session.root / "other.json")
+    when = session.fake.files[saved.file_id].created_time + timedelta(days=days)
+    peer_id = "other-file-0123456789"
+    metadata = SnapshotMetadata(1, when, 0, 0, 1)
+    session.fake.add(
+        peer_id,
+        snapshot_name(1, when, "eeeeeeeeeeee"),
+        content=encrypt(other.to_json_bytes(), PASSPHRASE, metadata),
+        created_time=when,
+    )
+    _grow(store, 2)
+    creates = _creates(session.fake)
+    refused = session.repo.save(store)
+    assert refused.outcome == OUTCOME_REFUSED
+    assert _creates(session.fake) == creates
+    reloaded = session.repo.reload()
+    assert reloaded.file_id == (peer_id if days < 0 else saved.file_id)
+    assert set(reloaded.conflict_file_ids) == {peer_id, saved.file_id}
+
+
 def test_corrupt_newest_falls_back_without_trashing(session: Session) -> None:
     session.repo.load_latest()
     store = _store(session.root / "memory.json")

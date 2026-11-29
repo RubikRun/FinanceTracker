@@ -87,16 +87,12 @@ class _Generations:
         self.newest = 1
         self.reloads = 0
 
-    def base_generation(self) -> int:
-        return self.base
-
-    def newest_generation(self) -> int:
-        return self.newest
-
-    def reload(self) -> int:
+    def reload_if_changed(self) -> bool:
+        if self.base == self.newest:
+            return False
         self.reloads += 1
         self.base = self.newest
-        return self.base
+        return True
 
 
 @dataclass
@@ -310,7 +306,8 @@ def test_a_fresh_lock_is_read_only_and_a_stale_one_waits_for_confirmation(world:
 
 
 def test_recover_takes_a_stale_lock_only_when_it_is_unchanged(world: World) -> None:
-    _lock(world).content = encode_lock(_held("Milena", NOW - timedelta(minutes=4)))
+    stale = replace(_held("Milena", NOW - timedelta(minutes=4)), snapshot_id=SNAPSHOT_ID)
+    _lock(world).content = encode_lock(stale)
     status = world.session.start()
     assert status.mode == MODE_STALE
     taken = world.session.recover(status)
@@ -319,6 +316,7 @@ def test_recover_takes_a_stale_lock_only_when_it_is_unchanged(world: World) -> N
     assert document.owner_label == "Boris"
     assert document.machine_id != OTHER_MACHINE
     assert document.session_token != "11" * 32
+    assert document.snapshot_id == SNAPSHOT_ID
 
 
 def test_duplicate_and_missing_lock_files_are_not_guessed() -> None:

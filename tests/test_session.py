@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -13,7 +13,13 @@ import pytest
 import cli
 from finance import default_data_path
 from finance.crypto import SnapshotMetadata, decrypt, encrypt
-from finance.drive_adapter import LOCK_FILE_NAME, GoogleDriveAdapter, generation_of_name, snapshot_name
+from finance.drive_adapter import (
+    LOCK_FILE_NAME,
+    DriveUploadUncertain,
+    GoogleDriveAdapter,
+    generation_of_name,
+    snapshot_name,
+)
 from finance.lock import (
     CHOICE_CREATE_LOCK,
     MODE_EDITABLE as LOCK_EDITABLE,
@@ -109,11 +115,11 @@ def _adapter(fake: FakeDrive) -> GoogleDriveAdapter:
     )
 
 
-def _session(adapter: GoogleDriveAdapter, root: Path) -> FinanceSession:
+def _session(adapter: GoogleDriveAdapter, root: Path, owner: str = "Boris") -> FinanceSession:
     return FinanceSession(
         adapter,
         folder_id=FOLDER_ID,
-        owner_label="Boris",
+        owner_label=owner,
         legacy_path=root / "legacy.json",
         memory_path=root / "not-written.json",
         sleep=lambda _delay: None,
@@ -396,6 +402,137 @@ def test_generation_changed_between_load_and_lock(world: World) -> None:
     assert "updated from the other computer" in status.message
     assert world.session.store is not None
     assert world.session.store.income[0].amount == Decimal("10")
+
+
+@pytest.mark.parametrize("pause", [False, True], ids=["close", "idle"])
+def test_sequential_editors_keep_both_changes_with_lagging_listings(
+    world: World, monkeypatch, pause: bool
+) -> None:
+    _plant(world.fake, _records(world.root, "20"), 1, "snap-0001-abcdefghij")
+    legacy_lock = encode_lock(replace(blank_lock(), format_version=1))
+    lock = world.fake.add(LOCK_ID, LOCK_FILE_NAME, content=legacy_lock)
+    first = world.session
+    assert first.open_with_passphrase(PASSPHRASE).can_edit
+    first.store.add_income("3", NOW.date(), "Boris")
+    world.fake.hide_created = True
+    saved = first.save()
+    assert saved.generation == 2 and not saved.dirty
+    if pause:
+        world.fake.date_header = _http_date(NOW + timedelta(minutes=11))
+        assert first.poll().mode == MODE_PAUSED
+    else:
+        assert first.close().mode == MODE_CLOSED
+    handoff = decode_lock(lock.content)
+    assert handoff.state == "free" and handoff.format_version == 2
+    assert handoff.snapshot_id in world.fake.hidden_ids
+
+    with monkeypatch.context() as second_profile:
+        second_profile.setenv("FINANCETRACKER_CONFIG_DIR", str(world.root / "second-profile"))
+        with _adapter(world.fake) as adapter:
+            second = _session(adapter, world.root, "Milena")
+            try:
+                opened = second.open_with_passphrase(PASSPHRASE)
+                assert opened.can_edit and opened.generation == 2
+                assert [r.amount for r in second.store.income] == [20, 3]
+                second.store.add_income("7", NOW.date(), "Milena")
+                saved = second.save()
+                assert saved.generation == 3 and not saved.dirty
+            finally:
+                second.close(discard=True)
+
+    reopened = first if pause else _session(world.adapter, world.root)
+    try:
+        status = reopened.resume() if pause else reopened.open_with_passphrase(PASSPHRASE)
+        assert status.can_edit and status.generation == 3
+        assert [r.amount for r in reopened.store.income] == [20, 3, 7]
+        assert sorted(generation_of_name(item.name) for item in _snapshots(world.fake)) == [1, 2, 3]
+    finally:
+        reopened.close()
+
+
+def test_first_snapshot_hidden_by_drive_is_found_before_setup(world: World, monkeypatch) -> None:
+    assert world.session.open_with_passphrase(PASSPHRASE).mode == MODE_SETUP
+    world.fake.hide_created = True
+    assert world.session.create_empty(PASSPHRASE, PASSPHRASE).generation == 1
+    lock, = _locks(world.fake)
+    world.fake.hidden_ids.remove(lock.file_id)
+    snapshot_id = decode_lock(lock.content).snapshot_id
+    assert snapshot_id in world.fake.hidden_ids
+
+    with monkeypatch.context() as other:
+        other.setenv("FINANCETRACKER_CONFIG_DIR", str(world.root / "second-profile"))
+        with _adapter(world.fake) as adapter:
+            viewer = _session(adapter, world.root, "Milena")
+            try:
+                opened = viewer.open_with_passphrase(PASSPHRASE)
+                assert opened.mode == MODE_READ_ONLY and opened.generation == 1
+                assert CHOICE_CREATE_EMPTY not in opened.choices
+                assert any(
+                    row.key == f"{SOURCE_DRIVE}:{snapshot_id}" and row.current
+                    for row in viewer.list_backups().valid
+                )
+            finally:
+                viewer.close()
+    assert len(_locks(world.fake)) == len(_snapshots(world.fake)) == 1
+
+
+def test_inaccessible_handoff_does_not_enable_an_older_copy(world: World) -> None:
+    _plant(world.fake, _records(world.root, "20"), 1, "snap-0001-abcdefghij")
+    lock = encode_lock(replace(blank_lock(), snapshot_id="unavailable-snapshot-0123456789"))
+    world.fake.add(LOCK_ID, LOCK_FILE_NAME, content=lock)
+    opened = world.session.open_with_passphrase(PASSPHRASE)
+    assert opened.mode == MODE_ACCESS_LOST and not opened.can_edit
+    assert world.session.poll() == opened
+    assert world.session.store is None
+    assert world.fake.files[LOCK_ID].content == lock
+    assert not any(call["method"] in {"create", "update"} for call in world.fake.calls)
+
+
+@pytest.mark.parametrize("applied", [False, True], ids=["write-failed", "confirmation-lost"])
+def test_retry_confirms_the_same_verified_upload(world: World, monkeypatch, applied: bool) -> None:
+    _plant(world.fake, _records(world.root, "20"), 1, "snap-0001-abcdefghij")
+    _free_lock(world.fake)
+    assert world.session.open_with_passphrase(PASSPHRASE).can_edit
+    world.session.store.add_income("3", NOW.date(), "Boris")
+    update = world.adapter.update_lock
+
+    def interrupt(file_id, content):
+        if applied:
+            update(file_id, content)
+        raise DriveUploadUncertain("Drive could not confirm the lock update.", file_id)
+
+    world.fake.hide_created = True
+    with monkeypatch.context() as fault:
+        fault.setattr(world.adapter, "update_lock", interrupt)
+        failed = world.session.save()
+    assert failed.dirty and failed.generation == 1
+    snapshot_id, = world.fake.hidden_ids
+    assert decode_lock(_locks(world.fake)[0].content).snapshot_id == (snapshot_id if applied else None)
+
+    saved = world.session.save()
+    assert saved.generation == 2 and not saved.dirty
+    assert decode_lock(_locks(world.fake)[0].content).snapshot_id == snapshot_id
+    assert len(_snapshots(world.fake)) == 2
+
+
+def test_lock_lost_during_upload_prevents_confirming_the_save(world: World) -> None:
+    _plant(world.fake, _records(world.root, "20"), 1, "snap-0001-abcdefghij")
+    _free_lock(world.fake)
+    assert world.session.open_with_passphrase(PASSPHRASE).can_edit
+    world.session.store.add_income("3", NOW.date(), "Boris")
+    lock = _locks(world.fake)[0]
+    other = encode_lock(replace(decode_lock(lock.content), owner_label="Milena", session_token="ab" * 32))
+
+    def change_owner(method: str) -> None:
+        if method == "create":
+            lock.content = other
+
+    world.fake.before_execute = change_owner
+    failed = world.session.save()
+    assert failed.mode == MODE_ACCESS_LOST and not failed.can_edit
+    assert failed.dirty and failed.generation == 1
+    assert [r.amount for r in world.session.store.income] == [20, 3]
+    assert lock.content == other
 
 
 def test_newer_copy_survives_older_files_with_higher_generations(world: World) -> None:

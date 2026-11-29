@@ -4,7 +4,8 @@
 for the window's poll timer. The window does not call ``LockSession``.
 Nothing here reads or writes the finance file, and nothing here deletes the
 Drive lock. The lock is the contents of ``finance_lock.json``. It is read and
-updated by the cached file id. ``appProperties`` are not used.
+updated by the cached file id. Version 2 also carries the last confirmed
+snapshot ID across heartbeats, release and takeover.
 
 Timings, all based on Drive's clock (the HTTP ``Date`` header), not on this
 computer's clock:
@@ -33,14 +34,22 @@ import re
 import secrets
 import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Protocol
 
 from .config import USERS
-from .drive_adapter import LOCK_FILE_NAME, DriveAdapter, DriveError, DriveUploadUncertain
+from .drive_adapter import (
+    LOCK_FILE_NAME,
+    DriveAdapter,
+    DriveError,
+    DriveFile,
+    DriveItemNotFound,
+    DriveUploadUncertain,
+)
+from .drive_folder import is_drive_item_id
 from .profile import (
     ConfigError,
     LocalConfig,
@@ -56,7 +65,7 @@ ACQUIRE_CONFIRMATION_DELAY = timedelta(seconds=5)
 IDLE_RELEASE_AFTER = timedelta(minutes=10)
 TIMER_POLL_SECONDS = 10
 
-LOCK_FORMAT_VERSION = 1
+LOCK_FORMAT_VERSION = 2
 STATE_HELD = "held"
 STATE_FREE = "free"
 
@@ -95,16 +104,8 @@ class LockError(Exception):
 
 
 class GenerationView(Protocol):
-    """Newest snapshot generation, without putting Drive calls in the GUI."""
-
-    def base_generation(self) -> int:
-        """Generation this session last loaded."""
-
-    def newest_generation(self) -> int:
-        """Newest generation currently in Drive."""
-
-    def reload(self) -> int:
-        """Load that generation and return it."""
+    def reload_if_changed(self) -> bool:
+        """Reload a changed snapshot or raise DriveError if editing would be unsafe."""
 
 
 @dataclass(frozen=True)
@@ -119,6 +120,7 @@ class LockDocument:
     machine_label: str
     acquired_at_utc: datetime | None
     heartbeat_at_utc: datetime | None
+    snapshot_id: str | None = None
 
     def __repr__(self) -> str:
         return f"LockDocument(state={self.state!r}, owner_label={self.owner_label!r})"
@@ -174,6 +176,8 @@ def encode_lock(document: LockDocument) -> bytes:
         "acquired_at_utc": _stamp(document.acquired_at_utc),
         "heartbeat_at_utc": _stamp(document.heartbeat_at_utc),
     }
+    if document.format_version == LOCK_FORMAT_VERSION:
+        payload["snapshot_id"] = document.snapshot_id
     return (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
@@ -188,7 +192,12 @@ def decode_lock(payload: bytes) -> LockDocument:
     if not isinstance(data, dict):
         raise LockError(_UNREADABLE)
     version = data.get("format_version")
-    if isinstance(version, bool) or version != LOCK_FORMAT_VERSION:
+    if type(version) is not int or version not in (1, LOCK_FORMAT_VERSION):
+        raise LockError(_UNREADABLE)
+    snapshot_id = data.get("snapshot_id")
+    if version == LOCK_FORMAT_VERSION and "snapshot_id" not in data:
+        raise LockError(_UNREADABLE)
+    if snapshot_id is not None and (version == 1 or not is_drive_item_id(snapshot_id)):
         raise LockError(_UNREADABLE)
     state = data.get("state")
     if state not in (STATE_HELD, STATE_FREE):
@@ -217,7 +226,7 @@ def decode_lock(payload: bytes) -> LockDocument:
     if state == STATE_HELD and (acquired is None or heartbeat is None):
         raise LockError(_UNREADABLE)
     return LockDocument(
-        format_version=LOCK_FORMAT_VERSION,
+        format_version=version,
         state=state,
         session_token=token if state == STATE_HELD or _TOKEN.fullmatch(token or "") else "",
         owner_label=owner,
@@ -225,6 +234,7 @@ def decode_lock(payload: bytes) -> LockDocument:
         machine_label=label,
         acquired_at_utc=acquired,
         heartbeat_at_utc=heartbeat,
+        snapshot_id=snapshot_id,
     )
 
 
@@ -344,6 +354,29 @@ class LockSession:
         with self._mutex:
             return self._guard(self._confirm_for_save)
 
+    def saved_snapshot_id(self, files: Sequence[DriveFile]) -> str | None:
+        """Read the handoff without taking the lock, including on the first open."""
+        ids = self._lock_ids(files)
+        if len(ids) != 1:
+            return None  # Acquisition handles missing and duplicate locks.
+        try:
+            return decode_lock(self._drive.read_lock(ids[0])).snapshot_id
+        except LockError:
+            return None  # Existing snapshots can still be viewed with an unreadable lock.
+
+    def publish_snapshot(self, previous_id: str | None, file_id: str) -> None:
+        """Record a verified save by ID before acknowledging it to the editor."""
+        with self._mutex:
+            current, now = self._read()
+            if not self._token or current.state != STATE_HELD or current.session_token != self._token:
+                self._lost(current)
+                raise LockError("The editing lock changed before the save could be confirmed.")
+            if current.snapshot_id == file_id:
+                return  # Drive applied an earlier publication whose response was lost.
+            if current.snapshot_id != previous_id:
+                raise LockError("The saved snapshot changed before this save could be confirmed.")
+            self._write_heartbeat(replace(current, snapshot_id=file_id), now)
+
     def reverify(self) -> LockStatus:
         """Fresh read after a gap. A matching token is refreshed. A different token is left alone."""
         with self._mutex:
@@ -379,7 +412,7 @@ class LockSession:
             return self._guard(self._poll)
 
     def resume(self) -> LockStatus:
-        """Take the lock again after idle. Reload first when Drive has a newer generation."""
+        """Take the lock again after idle and refresh a changed snapshot."""
         with self._mutex:
             return self._guard(self._resume)
 
@@ -463,7 +496,7 @@ class LockSession:
         self._file_id = file_id
         current, now = self._read()
         if current.state == STATE_FREE:
-            return self._claim()
+            return self._claim(current)
         if (
             self._token
             and current.session_token == self._token
@@ -471,19 +504,19 @@ class LockSession:
         ):
             self._verified_at = now
             self._last_heartbeat_at = current.heartbeat_at_utc
-            return self._editable(current)
+            return self._after_acquire(current)
         if current.machine_id == self._machine_id:
             return self._takeover_offer(current)
         if not self._fresh(current, now):
             return self._stale_offer(current)
         return self._readonly(current, raced=False)
 
-    def _claim(self) -> LockStatus:
+    def _claim(self, current: LockDocument) -> LockStatus:
         if not self._file_id:
             raise LockError(_UNREADABLE)
         now = self._sample_time()
         token = secrets.token_hex(32)
-        payload = encode_lock(self._held_document(now, token))
+        payload = encode_lock(self._held_document(now, token, current.snapshot_id))
         try:
             self._drive.update_lock(self._file_id, payload)
         except DriveUploadUncertain:
@@ -529,7 +562,11 @@ class LockSession:
         self._last_activity = now
         self._activity = False
         self._write_session_file(token)
-        return self._editable(current)
+        return self._after_acquire(current)
+
+    def _after_acquire(self, document: LockDocument) -> LockStatus:
+        status = self._editable(document)
+        return self._note(status, self._reload_if_needed())
 
     def _reverify(self) -> LockStatus:
         if not self._token or not self._file_id:
@@ -593,16 +630,7 @@ class LockSession:
             if closing:
                 self.process_lock.release()
             return self._lost(current)
-        freed = LockDocument(
-            format_version=LOCK_FORMAT_VERSION,
-            state=STATE_FREE,
-            session_token="",
-            owner_label=current.owner_label,
-            machine_id=current.machine_id,
-            machine_label=current.machine_label,
-            acquired_at_utc=current.acquired_at_utc,
-            heartbeat_at_utc=current.heartbeat_at_utc,
-        )
+        freed = replace(current, state=STATE_FREE, session_token="")
         self._drive.update_lock(self._file_id, encode_lock(freed))
         self._forget_ownership()
         if closing:
@@ -642,7 +670,7 @@ class LockSession:
             and self._fresh(current, now)
         ):
             return self._readonly(current, raced=False)
-        return self._claim()
+        return self._claim(current)
 
     def _create_missing(self) -> LockStatus:
         if not self.process_lock.try_acquire():
@@ -658,15 +686,15 @@ class LockSession:
             again = self._locate()
             if isinstance(again, str):
                 return self._decide_document(again)
+            if again.mode == MODE_MISSING:
+                raise
             return again
+        self._remember_id(created.file.file_id)
         again = self._locate()
         if isinstance(again, str):
             if again != created.file.file_id:
                 return self._duplicate()
             return self._decide_document(again)
-        if again.mode == MODE_MISSING:
-            self._remember_id(created.file.file_id)
-            return self._decide_document(created.file.file_id)
         return again
 
     def _poll(self) -> LockStatus:
@@ -698,20 +726,10 @@ class LockSession:
         if self._dirty:
             return self._status
         reloaded = self._reload_if_needed()
-        status = self._start_locked()
-        if status.can_edit:
-            reloaded = self._reload_if_needed() or reloaded
-            status = self._status
-        return self._note(status, reloaded)
+        return self._note(self._start_locked(), reloaded)
 
     def _reload_if_needed(self) -> bool:
-        view = self._generations
-        if view is None:
-            return False
-        if view.newest_generation() == view.base_generation():
-            return False
-        view.reload()
-        return True
+        return self._generations is not None and self._generations.reload_if_changed()
 
     def _timer_loop(self) -> None:
         while not self._stop.wait(self._timer_interval):
@@ -730,15 +748,29 @@ class LockSession:
                     choices=(CHOICE_REVERIFY,),
                 )
 
+    def _lock_ids(self, files: Sequence[DriveFile]) -> list[str]:
+        ids = [item.file_id for item in files if item.name == LOCK_FILE_NAME]
+        if ids or self._file_id is None:
+            return ids
+        try:
+            cached = self._drive.find_app_file(self._file_id)
+        except DriveItemNotFound:
+            return []
+        if cached is None:
+            return []
+        if cached.name != LOCK_FILE_NAME:
+            raise DriveError("The saved lock file ID no longer identifies the lock in this folder.")
+        return [cached.file_id]
+
     def _locate(self) -> str | LockStatus:
         listing = self._drive.list_children()
-        locks = [item for item in listing if item.name == LOCK_FILE_NAME]
         self._snapshots_seen = any(item.generation is not None for item in listing)
+        locks = self._lock_ids(listing)
         if len(locks) > 1:
             return self._duplicate()
         if not locks:
             return self._missing()
-        found = locks[0].file_id
+        found = locks[0]
         cached = self._config.lock_file_id
         if cached and cached != found:
             return self._publish(
@@ -775,7 +807,7 @@ class LockSession:
         self._config.lock_file_id = file_id
         save_local_config(self._config)
 
-    def _held_document(self, now: datetime, token: str) -> LockDocument:
+    def _held_document(self, now: datetime, token: str, snapshot_id: str | None) -> LockDocument:
         return LockDocument(
             format_version=LOCK_FORMAT_VERSION,
             state=STATE_HELD,
@@ -785,6 +817,7 @@ class LockSession:
             machine_label=self._machine_label,
             acquired_at_utc=now,
             heartbeat_at_utc=now,
+            snapshot_id=snapshot_id,
         )
 
     def _editable(self, document: LockDocument) -> LockStatus:
@@ -940,7 +973,7 @@ class LockSession:
         self._clear_session_file()
 
     def _note(self, status: LockStatus, reloaded: bool) -> LockStatus:
-        if not reloaded:
+        if not reloaded or status.reloaded:
             return status
         noted = replace(
             status,
@@ -1018,8 +1051,13 @@ def _real_sleep(seconds: float) -> None:
 
 
 def _require_document(document: LockDocument) -> None:
-    if document.format_version != LOCK_FORMAT_VERSION:
+    version = document.format_version
+    if type(version) is not int or version not in (1, LOCK_FORMAT_VERSION):
         raise LockError("Refusing to write a lock file of an unknown format.")
+    if document.snapshot_id is not None and (
+        document.format_version == 1 or not is_drive_item_id(document.snapshot_id)
+    ):
+        raise LockError("Refusing to write an invalid snapshot reference.")
     if document.state not in (STATE_HELD, STATE_FREE):
         raise LockError("Refusing to write a lock file in this state.")
     if document.state == STATE_HELD:

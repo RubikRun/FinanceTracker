@@ -314,13 +314,13 @@ A forgotten passphrase makes the data and every backup permanently unreadable. T
 
 ### What a save does
 
-Each successful add, edit, or delete uploads one new encrypted file, named like `finance_snapshot_g000123_<UTC time>_<random>.enc`. The generation number increases by one. The window says **Saving…** while that upload is checked, and **Connected — saved** only after the downloaded bytes match what was encrypted. Closing a window that is already saved does not upload another copy.
+Each successful add, edit, or delete uploads one new encrypted file, named like `finance_snapshot_g000123_<UTC time>_<random>.enc`. The generation number increases by one. The window shows **Connected — saved** after the app verifies the uploaded snapshot and records its exact Drive file ID in the shared lock. The next computer can open that file by ID even while Drive omits it from the folder listing. Closing a saved window releases the lock and preserves that ID.
 
-If a save cannot be verified, the change stays on screen as unsaved and the previous good snapshot stays in Drive. Retry from the status line while you still hold the lock. If Drive received the upload before verification was interrupted, reopening can show that generation. Check the existing dataset and Backups before entering the change again. When a newer generation blocks a stale save, the app offers to keep the unsaved change visible or reload the Drive copy and discard it. It does not merge changes.
+If a save cannot be verified, the change stays on screen as unsaved and the previous good snapshot stays in Drive. Retry from the status line while you still hold the lock. If Drive received the upload before verification was interrupted, reopening can show that generation. Check the existing dataset and Backups before entering the change again. A newer generation or a newly discovered conflicting copy of the same generation blocks a stale save. You can keep the unsaved change visible or reload the Drive copy and discard the change.
 
 ### Lock
 
-One permanent `finance_lock.json` lives in the Drive folder. It is updated in place and is not deleted. Only one computer edits at a time.
+One permanent `finance_lock.json` lives in the Drive folder. It is updated in place. Use the updated app on both computers before migration. It upgrades an existing version 1 lock the next time it takes the lock for editing. Earlier app versions cannot take a version 2 lock.
 
 - While the other person holds the lock, this window opens **read-only** and can still show totals, tables, and the chart. Add, edit, and delete are hidden.
 - After about 10 minutes with no typing or clicking, and with nothing unsaved, the lock is released and the window shows **Paused**. Click **Resume editing**. If the other computer saved in the meantime, the window reloads that data before an edit dialog opens.
