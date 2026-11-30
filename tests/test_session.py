@@ -1444,3 +1444,118 @@ def test_wrong_passphrase_does_not_upload_a_local_copy(world: World) -> None:
     assert load_local_config().cloud_mode is False
     assert "wrong-passphrase-value" not in failed.message
     assert (encrypted_snapshots_dir() / name).is_file()
+
+
+def _damaged_startup(world):
+    source = _records(world.root, '14.20')
+    _plant(world.fake, source, 7, 'snap-0007-abcdefghij')
+    _free_lock(world.fake)
+    world.fake.files[LOCK_ID].content = encode_lock(replace(
+        blank_lock(), snapshot_id='snap-0007-abcdefghij'
+    ))
+    assert world.session.open_with_passphrase(PASSPHRASE).generation == 7
+    world.session.close()
+    remote = world.fake.files['snap-0007-abcdefghij']
+    remote.content = remote.content[:-1] + bytes([remote.content[-1] ^ 1])
+    world.session = _session(world.adapter, world.root)
+    return source, remote
+
+
+def test_startup_local_recovery_preserves_damaged_files_and_reopens(world):
+    from tests.scripted_prompts import ScriptedPrompts
+    from ui.cloud_open import continue_open
+    source, remote = _damaged_startup(world)
+    damaged = remote.content
+    # A malformed higher generation must also be left intact and superseded.
+    world.fake.add('bad-0012-abcdefghij', snapshot_name(12, NOW, '000000000012'), content=b'bad')
+    status = world.session.open_with_passphrase(PASSPHRASE)
+    assert status.mode == MODE_SETUP and CHOICE_RESTORE_LOCAL in status.choices
+    cancelled = ScriptedPrompts(choices=[CHOICE_RESTORE_LOCAL, 'cancel'], confirms=[False])
+    assert continue_open(world.session, cancelled, status) is None
+    assert len(_snapshots(world.fake)) == 2
+    prompts = ScriptedPrompts(choices=[CHOICE_RESTORE_LOCAL], confirms=[True])
+    restored = continue_open(world.session, prompts, status)
+    assert restored.can_edit and not restored.dirty and restored.generation == 13
+    _same(world.session.store.to_json_bytes(), source.to_json_bytes())
+    assert remote.content == damaged and not remote.trashed
+    assert not world.fake.files['bad-0012-abcdefghij'].trashed
+    world.session.close()
+    world.session = _session(world.adapter, world.root)
+    assert world.session.open_with_passphrase(PASSPHRASE).generation == 13
+    _same(world.session.store.to_json_bytes(), source.to_json_bytes())
+
+
+def test_startup_local_recovery_wrong_passphrase_never_takes_lock(world):
+    _damaged_startup(world)
+    before = world.fake.files[LOCK_ID].content
+    status = world.session.open_with_passphrase('wrong')
+    assert CHOICE_RESTORE_LOCAL in status.choices
+    result = world.session.restore_local_copy()
+    assert not result.can_edit and world.session.store is None
+    assert world.fake.files[LOCK_ID].content == before
+    assert len(_snapshots(world.fake)) == 1
+
+
+@pytest.mark.parametrize('stale', [False, True])
+def test_startup_local_recovery_respects_other_editor(world, stale):
+    from tests.scripted_prompts import ScriptedPrompts
+    from ui.cloud_open import continue_open
+    from finance.lock import CHOICE_RECOVER
+    source, _ = _damaged_startup(world)
+    _held_lock(world.fake)
+    if stale:
+        world.fake.date_header = _http_date(NOW + timedelta(minutes=4))
+    before = world.fake.files[LOCK_ID].content
+    status = world.session.open_with_passphrase(PASSPHRASE)
+    blocked = world.session.restore_local_copy()
+    assert not blocked.can_edit and world.session.store is None
+    assert world.fake.files[LOCK_ID].content == before
+    assert len(_snapshots(world.fake)) == 1
+    if stale:
+        prompts = ScriptedPrompts(choices=[CHOICE_RECOVER], confirms=[True])
+        result = continue_open(world.session, prompts, blocked)
+        assert result.can_edit and not result.dirty
+        _same(world.session.store.to_json_bytes(), source.to_json_bytes())
+
+
+@pytest.mark.parametrize('when', ['before_recheck', 'before_upload'])
+def test_startup_local_recovery_does_not_overwrite_new_remote_data(world, monkeypatch, when):
+    _damaged_startup(world)
+    world.session.open_with_passphrase(PASSPHRASE)
+    newer = _records(world.root, '99.00')
+    def plant():
+        _plant(world.fake, newer, 8, 'snap-0008-abcdefghij')
+    if when == 'before_recheck':
+        plant()
+    else:
+        original = world.session._repo.save
+        def save(store):
+            plant()
+            return original(store)
+        monkeypatch.setattr(world.session._repo, 'save', save)
+    status = world.session.restore_local_copy()
+    assert len(_snapshots(world.fake)) == 2
+    if when == 'before_recheck':
+        assert status.generation == 8 and not status.dirty
+        _same(world.session.store.to_json_bytes(), newer.to_json_bytes())
+    else:
+        assert status.dirty and 'not uploaded' in status.message
+
+
+def test_interrupted_startup_local_recovery_retries_same_upload(world, monkeypatch):
+    source, remote = _damaged_startup(world)
+    world.session.open_with_passphrase(PASSPHRASE)
+    download = world.adapter.download
+    def unavailable(file_id):
+        if file_id.startswith('created-'):
+            raise DriveUnavailable('Synthetic readback outage')
+        return download(file_id)
+    monkeypatch.setattr(world.adapter, 'download', unavailable)
+    pending = world.session.restore_local_copy()
+    assert pending.dirty and pending.confirmation_pending
+    assert len(_snapshots(world.fake)) == 2 and not remote.trashed
+    monkeypatch.setattr(world.adapter, 'download', download)
+    saved = world.session.save()
+    assert saved.generation == 8 and not saved.dirty
+    assert len(_snapshots(world.fake)) == 2
+    _same(world.session.store.to_json_bytes(), source.to_json_bytes())

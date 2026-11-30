@@ -345,6 +345,8 @@ This computer also keeps the 10 newest encrypted snapshots in the profile direct
 
 **Backups** lists generation, time, source, and record counts. Drive entries use the owner's Google account label where available. Snapshot headers expose counts, generation, time, and next ID. Transaction details are encrypted. A readable header alone does not verify a snapshot. Restore verifies the selected data and, if it differs from the current data, uploads it as a new generation. Restore requires the editing lock and a clean window.
 
+If no Drive snapshot can be opened but this computer has an encrypted backup, startup offers **Restore a local encrypted copy**. Confirm recovery with the backup's existing passphrase. The app verifies the local copy before taking the editing lock, rechecks Drive, and uploads a generation above every damaged snapshot while leaving those files in place. If a readable Drive snapshot appears during that recheck, it opens that dataset instead. A stale lock still requires explicit confirmation; a wrong passphrase never starts recovery.
+
 ### Command line
 
 `cli.py` reads and writes the checkout's local JSON when cloud mode is off for the active profile, even immediately after `google_setup` saves a folder ID. Use the GUI during migration and for synced records.

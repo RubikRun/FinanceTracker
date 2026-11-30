@@ -349,14 +349,16 @@ class FinanceSession:
         if loaded.outcome == OUTCOME_EMPTY:
             return self._setup_status()
         if loaded.outcome == OUTCOME_UNREADABLE:
-            self._repo = None
             self._store = None
             self._committed = None
+            choices = loaded.choices or (CHOICE_RETRY_PASSPHRASE, CHOICE_CANCEL)
+            if LocalEncryptedCopies(self._local_dir).names():
+                choices = (CHOICE_RESTORE_LOCAL, *choices)
             return self._publish(
                 MODE_SETUP,
                 loaded.message,
                 can_edit=False,
-                choices=loaded.choices or (CHOICE_RETRY_PASSPHRASE, CHOICE_CANCEL),
+                choices=choices,
             )
         if loaded.outcome != OUTCOME_LOADED or loaded.store is None:
             self._repo = None
@@ -612,7 +614,14 @@ class FinanceSession:
         return self._apply_save(result)
 
     def restore_local_copy(self) -> SessionStatus:
-        """Upload the newest local encrypted copy when the Drive folder has no snapshot."""
+        """Restore a verified local copy when Drive has no readable dataset."""
+        if self._store is not None and not self._closed:
+            return self._publish(
+                self._mode,
+                "A dataset is already open. Use Backups to restore a selected copy.",
+                can_edit=self.can_edit,
+                choices=self._status.choices,
+            )
         if self._closed:
             return self._publish(
                 MODE_CLOSED, "This session is closed. Nothing was uploaded.", can_edit=False
@@ -628,18 +637,6 @@ class FinanceSession:
         problem = self._require_drive()
         if problem is not None:
             return problem
-        try:
-            if self._remote_snapshot_count() > 0:
-                return self._publish(
-                    MODE_SETUP,
-                    "This Drive folder already has a snapshot. The local copy was not uploaded.",
-                    can_edit=False,
-                    choices=(CHOICE_CANCEL,),
-                )
-        except DriveError as exc:
-            return self._publish(
-                MODE_ACCESS_LOST, str(exc), can_edit=False, choices=(CHOICE_TRY_AGAIN,)
-            )
         try:
             opened = self._repo.open_newest_local()
         except SnapshotError as exc:
@@ -880,14 +877,14 @@ class FinanceSession:
         return self._from_lock(status)
 
     def _install_local_dataset(self, source: FinanceStore) -> SessionStatus:
-        """Create or reuse the lock, then upload ``source`` when the folder is still empty."""
+        """Under the lock, recheck Drive before recovering verified local data."""
         self._ensure_lock_session()
         assert self._lock is not None and self._repo is not None
         status = self._lock.create_missing_lock()
         if not status.can_edit:
             return self._from_lock(status)
         try:
-            loaded = self._repo.load_latest()
+            loaded = self._repo.load_latest(allow_local_recovery=True)
         except (SnapshotError, DriveError) as exc:
             return self._publish(
                 MODE_EDITABLE,
@@ -903,7 +900,7 @@ class FinanceSession:
                 "A snapshot was already in the folder. The local copy was not uploaded over it.",
                 can_edit=True,
             )
-        if loaded.outcome != OUTCOME_EMPTY:
+        if loaded.outcome not in (OUTCOME_EMPTY, OUTCOME_UNREADABLE):
             return self._publish(
                 MODE_EDITABLE,
                 loaded.message,

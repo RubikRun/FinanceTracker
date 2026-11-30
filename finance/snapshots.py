@@ -639,14 +639,21 @@ class SnapshotRepository:
         self._committed: bytes | None = None
         self._session_ids: list[str] = []
         self._hold: SaveResult | None = None
+        self._recovery_files: tuple[DriveFile, ...] | None = None
 
-    def load_latest(self) -> LoadResult:
+    def load_latest(self, *, allow_local_recovery: bool = False) -> LoadResult:
         """Open the newest snapshot that decrypts and validates.
 
         An empty folder loads nothing and does not create a dataset. A folder
         whose snapshots all fail does not create a blank dataset either.
+
+        ``allow_local_recovery`` is reserved for an explicit restore after the
+        caller verifies a local copy and acquires the editing lock. If every
+        remote snapshot fails, it permits saving above their highest generation
+        only while that exact set of remote snapshots remains unchanged.
         """
         self._hold = None
+        self._recovery_files = None
         try:
             files, saved_id = self._current_files()
             if self._pending_upload is not None:
@@ -738,6 +745,14 @@ class SnapshotRepository:
                 local_copy_names=self._copies.names(),
             )
         self._ready = False
+        if allow_local_recovery:
+            # Only the explicit local-restore path enables this, after decrypting
+            # a local copy and acquiring the lock. Reserve a generation above
+            # every damaged file and refuse a save if this listing changes.
+            self._recovery_files = tuple(snapshots)
+            self._base_file = min(snapshots, key=snapshot_order)
+            self._committed = None
+            self._ready = True
         return LoadResult(
             outcome=OUTCOME_UNREADABLE,
             message=(
@@ -1130,6 +1145,7 @@ class SnapshotRepository:
         self._base_conflicts = verified.result.conflict_file_ids
         self._committed = verified.document
         self._pending_publication = None
+        self._recovery_files = None
         try:
             prune = self._prune(files, now=when, protected=verified.file.file_id)
         except (DriveError, SnapshotError, OSError):
@@ -1376,6 +1392,10 @@ class SnapshotRepository:
         return min(candidates, key=lambda item: _selection_order(item, saved_id), default=None)
 
     def _matches_base(self, current: DriveFile | None, files: Sequence[DriveFile]) -> bool:
+        if self._recovery_files is not None:
+            expected = {f.file_id: (f.name, f.md5_checksum) for f in self._recovery_files}
+            actual = {f.file_id: (f.name, f.md5_checksum) for f in _snapshot_files(files)}
+            return expected == actual
         if self._base_file is None or current is None:
             return self._base_file is current
         return _same_snapshot(self._base_file, current) and set(

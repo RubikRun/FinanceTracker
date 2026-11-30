@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 
-from finance.lock import CHOICE_REVERIFY, CHOICE_TRY_AGAIN
+from finance.lock import CHOICE_RECOVER, CHOICE_TAKE_OVER, CHOICE_REVERIFY, CHOICE_TRY_AGAIN
 from finance.session import (
     CHOICE_CANCEL_CLOSE,
     CHOICE_CREATE_EMPTY,
@@ -44,6 +44,8 @@ _CHOICE_LABELS = {
     CHOICE_RETRY_SAVE: "Try again",
     CHOICE_TRY_AGAIN: "Try again",
     CHOICE_REVERIFY: "Try again",
+    CHOICE_RECOVER: "Recover the editing lock",
+    CHOICE_TAKE_OVER: "Take over the editing lock",
     CHOICE_DISCARD: "Discard",
     CHOICE_CANCEL_CLOSE: "Cancel",
 }
@@ -62,10 +64,10 @@ _BACKUP_INTRO = (
     "Keep it outside the shared Drive folder."
 )
 _RESTORE_LOCAL_INTRO = (
-    "This uploads the newest encrypted copy on this computer as a new snapshot "
-    "in the empty Drive folder, and creates the lock file if it is missing. "
-    "The copy on this computer stays where it is. "
-    "If this folder should already have your data, cancel and check the folder."
+    "This verifies the newest usable encrypted copy on this computer and restores it "
+    "as a new snapshot if Drive has no readable dataset. Existing damaged snapshots "
+    "are kept. The editing lock is required. If a readable Drive snapshot appears "
+    "during recovery, it will be opened instead. Confirm that this is the intended folder."
 )
 
 
@@ -113,6 +115,13 @@ def _dispatch(session, prompts, picked: str, invoke: _Call) -> SessionStatus | N
         return _as_status(invoke(session.restore_local_copy))
     if picked == CHOICE_INSPECT_RECOVER:
         return _inspect(session, prompts, invoke)
+    if picked in (CHOICE_RECOVER, CHOICE_TAKE_OVER):
+        if not prompts.confirm("Take the lock?", session.status.message):
+            return None
+        status = _as_status(invoke(session.recover_lock))
+        if status.can_edit:
+            return _as_status(invoke(session.restore_local_copy))
+        return status
     if picked in (CHOICE_RETRY_PASSPHRASE, CHOICE_TRY_AGAIN, CHOICE_REVERIFY):
         return _open_again(session, prompts, invoke)
     prompts.warn("Finance Tracker", "That choice is not available. Nothing was changed.")
