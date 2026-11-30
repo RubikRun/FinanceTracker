@@ -829,6 +829,7 @@ class SnapshotRepository:
         This does not upload. A failure raises ``SnapshotError`` and leaves Drive alone.
         """
         source, ident = _split_recovery_key(key)
+        drive_item = None
         if source == SOURCE_DRIVE:
             try:
                 files, _ = self._current_files()
@@ -841,16 +842,16 @@ class SnapshotRepository:
                 raise SnapshotError(
                     "That snapshot is not in the Drive folder. Nothing was uploaded."
                 )
-            item = matches[0]
-            if self._cache.invalid(item) is not None:
+            drive_item = matches[0]
+            if self._cache.invalid(drive_item) is not None:
                 raise SnapshotError(
                     "That snapshot failed validation and cannot be restored. Nothing was uploaded."
                 )
             try:
-                envelope = self._envelope(item)
+                envelope = self._envelope(drive_item)
             except DriveError as exc:
                 raise SnapshotError(str(exc)) from None
-            name = item.name
+            name = drive_item.name
         else:
             try:
                 name = _snapshot_filename(ident)
@@ -875,10 +876,14 @@ class SnapshotRepository:
                 decrypted.plaintext, decrypted.metadata, name
             )
         except CryptoError:
+            if drive_item is not None and self._base_file is not None:
+                self._cache.mark_invalid(drive_item, _DECRYPT_FAILED)
             raise SnapshotError(
                 "That snapshot could not be decrypted. Nothing was uploaded."
             ) from None
-        except _InvalidSnapshot:
+        except _InvalidSnapshot as exc:
+            if drive_item is not None:
+                self._cache.mark_invalid(drive_item, str(exc))
             raise SnapshotError(
                 "That snapshot is not a valid finance document. Nothing was uploaded."
             ) from None
@@ -1494,6 +1499,7 @@ class _LocalHeader:
     next_id: int | None
     invalid: bool
     reason: str
+    md5_checksum: str = ""
 
 
 _EARLIEST = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -1562,7 +1568,7 @@ def summary_text(catalog: RecoveryCatalog) -> str:
     if catalog.message.strip():
         lines.append(catalog.message.strip())
     if catalog.valid:
-        lines.append("Snapshots that can be restored:")
+        lines.append("Available backups:")
         for item in catalog.valid:
             suffix = " Current." if item.current else ""
             lines.append(f"- {recovery_label(item)}.{suffix}")
@@ -1712,6 +1718,7 @@ def _local_headers(directory: Path) -> tuple[_LocalHeader, ...]:
                 metadata.next_id,
                 False,
                 "",
+                md5_checksum=hashlib.md5(envelope).hexdigest(),
             )
         )
     return tuple(found)
@@ -1725,7 +1732,11 @@ def _assemble_catalog(
     current_generation: int | None,
     message: str,
 ) -> RecoveryCatalog:
-    valid_drive_names = {item.name for item in described if not item.invalid}
+    drive_names = {item.name for item in described}
+    drive_copies = {
+        (item.name, item.md5_checksum)
+        for item in described if not item.invalid and item.md5_checksum
+    }
     rows: list[RecoveryItem] = []
     for item in described:
         rows.append(
@@ -1747,7 +1758,7 @@ def _assemble_catalog(
             )
         )
     for local in local_headers:
-        if not local.invalid and local.name in valid_drive_names:
+        if not local.invalid and (local.name, local.md5_checksum) in drive_copies:
             continue
         rows.append(
             RecoveryItem(
@@ -1771,6 +1782,10 @@ def _assemble_catalog(
     for row in rows:
         if row.generation is None:
             continue
+        # Two copies of the same named snapshot can differ after damage.
+        # They are one save for the purpose of detecting competing saves.
+        if row.source == SOURCE_LOCAL and row.name in drive_names:
+            continue
         counts[row.generation] = counts.get(row.generation, 0) + 1
     marked: list[RecoveryItem] = []
     for row in rows:
@@ -1779,7 +1794,7 @@ def _assemble_catalog(
     marked.sort(key=_recovery_sort_key, reverse=True)
     valid = [item for item in marked if not item.invalid]
     unusable = [item for item in marked if item.invalid]
-    if current_generation is not None and not any(item.current for item in valid):
+    if current_generation is not None and current_file_id is None:
         for index, item in enumerate(valid):
             if item.generation == current_generation:
                 valid[index] = replace(item, current=True)

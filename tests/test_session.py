@@ -1014,6 +1014,40 @@ def test_backup_list_is_newest_first_and_does_not_decrypt(world: World, monkeypa
     assert len(_snapshots(world.fake)) == 4
 
 
+def test_restore_intact_local_backup_when_drive_contents_are_damaged(world: World) -> None:
+    original = _records(world.root, "11.00")
+    file_id = "snap-0001-abcdefghij"
+    _plant(world.fake, original, 1, file_id)
+    _free_lock(world.fake)
+    session = world.session
+    assert session.open_with_passphrase(PASSPHRASE).generation == 1
+    session.store.delete_record(original.income[0].id)
+    assert session.save().generation == 2
+
+    def older_copies():
+        return [row for row in session.list_backups().valid if row.generation == 1]
+
+    assert [row.source for row in older_copies()] == [SOURCE_DRIVE]
+    remote = world.fake.files[file_id]
+    remote.content = remote.content[:-1] + bytes([remote.content[-1] ^ 1])
+    copies = {row.source: row for row in older_copies()}
+    assert set(copies) == {SOURCE_DRIVE, SOURCE_LOCAL}
+    assert not any(row.conflict or row.current for row in copies.values())
+    failed = session.restore_backup(copies[SOURCE_DRIVE].key)
+    assert "could not be decrypted" in failed.message
+    assert [row.source for row in older_copies()] == [SOURCE_LOCAL]
+
+    restored = session.restore_backup(copies[SOURCE_LOCAL].key)
+    assert restored.generation == 3 and not restored.dirty
+    session.close()
+    reopened = _session(world.adapter, world.root)
+    try:
+        assert reopened.open_with_passphrase(PASSPHRASE).generation == 3
+        _same(reopened.store.to_json_bytes(), original.to_json_bytes())
+    finally:
+        reopened.close()
+
+
 def test_restore_refuses_while_dirty_and_without_the_lock(world: World) -> None:
     first = _records(world.root, "11.00")
     second = _records(world.root, "22.00")

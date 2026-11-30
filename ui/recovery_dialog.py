@@ -38,7 +38,7 @@ def _where(item: RecoveryItem) -> str:
 
 
 def _note(item: RecoveryItem) -> str:
-    parts: list[str] = []
+    parts = ["Verified" if item.known_valid else "Unverified"]
     if item.current:
         parts.append("Current")
     if item.conflict:
@@ -86,7 +86,7 @@ class RecoveryDialog(QDialog):
             blocked.setStyleSheet("color: #9a3412;")
             root.addWidget(blocked)
 
-        root.addWidget(QLabel("Can be restored"))
+        root.addWidget(QLabel("Available backups"))
         self._valid = self._table(
             ["Generation", "When", "Saved by", "Spending", "Income", "Where", "Note"]
         )
