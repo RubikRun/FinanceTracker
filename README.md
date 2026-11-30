@@ -318,6 +318,8 @@ Each successful add, edit, or delete uploads one new encrypted file, named like 
 
 If a save cannot be verified, the change stays on screen as unsaved and the previous good snapshot stays in Drive. Retry from the status line while you still hold the lock. If Drive received the upload before verification was interrupted, reopening can show that generation. Check the existing dataset and Backups before entering the change again. A newer generation or a newly discovered conflicting copy of the same generation blocks a stale save. You can keep the unsaved change visible or reload the Drive copy and discard the change.
 
+If an interrupted upload appears later with the same generation as a confirmed save, the confirmed snapshot identified by the shared lock remains current. The competing copy stays available in Backups. Opening and saving use the same selection rule; higher generations and recovery from a damaged snapshot are still checked normally.
+
 ### Lock
 
 One permanent `finance_lock.json` lives in the Drive folder. It is updated in place. Use the updated app on both computers before migration. It upgrades an existing version 1 lock the next time it takes the lock for editing. Earlier app versions cannot take a version 2 lock.

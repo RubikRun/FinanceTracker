@@ -451,6 +451,90 @@ def test_sequential_editors_keep_both_changes_with_lagging_listings(
         reopened.close()
 
 
+@pytest.mark.parametrize("action", ["reopen", "resume", "reload"])
+def test_confirmed_save_survives_late_unconfirmed_peer(world: World, monkeypatch, action: str) -> None:
+    base_id = "base-snapshot-0123456789"
+    _plant(world.fake, _records(world.root, "20"), 1, base_id)
+    _free_lock(world.fake)
+    world.fake.files[LOCK_ID].content = encode_lock(replace(blank_lock(), snapshot_id=base_id))
+    first = world.session
+    assert first.open_with_passphrase(PASSPHRASE).can_edit
+    first.store.add_income("3", NOW.date(), "Boris")
+    download = world.adapter.download
+
+    def interrupted(file_id):
+        if file_id != base_id:
+            raise DriveUnavailable("Synthetic read-back outage")
+        return download(file_id)
+
+    world.fake.hide_created = True
+    with monkeypatch.context() as outage:
+        outage.setattr(world.adapter, "download", interrupted)
+        assert first.save().confirmation_pending
+        assert first.close(discard=True).mode == MODE_CLOSED
+    assert decode_lock(world.fake.files[LOCK_ID].content).snapshot_id == base_id
+
+    with monkeypatch.context() as profile:
+        profile.setenv("FINANCETRACKER_CONFIG_DIR", str(world.root / "second-profile"))
+        world.fake.date_header = _http_date(NOW + timedelta(minutes=2))
+        with _adapter(world.fake) as adapter:
+            second = _session(adapter, world.root, "Milena")
+            try:
+                assert second.open_with_passphrase(PASSPHRASE).can_edit
+                second.store.add_income("7", NOW.date(), "Milena")
+                saved = second.save()
+                assert saved.generation == 2 and not saved.dirty
+                confirmed_id = decode_lock(world.fake.files[LOCK_ID].content).snapshot_id
+                if action == "reopen":
+                    second.close()
+                    second = _session(adapter, world.root, "Milena")
+                elif action == "resume":
+                    world.fake.date_header = _http_date(NOW + timedelta(minutes=13))
+                    assert second.poll().mode == MODE_PAUSED
+                world.fake.hidden_ids.clear()
+                if action == "reopen":
+                    status = second.open_with_passphrase(PASSPHRASE)
+                elif action == "resume":
+                    status = second.resume()
+                else:
+                    # Discovery must still block an unreviewed conflicting save.
+                    second.store.add_income("9", NOW.date(), "Milena")
+                    assert second.save().dirty
+                    assert len(_snapshots(world.fake)) == 3
+                    status = second.reload_discard()
+                assert status.can_edit and status.generation == 2 and not status.dirty
+                assert [r.amount for r in second.store.income] == [20, 7]
+                catalog = second.list_backups()
+                assert any(row.key == f"{SOURCE_DRIVE}:{confirmed_id}" and row.current for row in catalog.valid)
+                assert len([row for row in catalog.valid if row.generation == 2 and row.conflict]) == 2
+                second.store.add_income("11", NOW.date(), "Milena")
+                saved = second.save()
+                assert saved.generation == 3 and not saved.dirty
+                second.close()
+                second = _session(adapter, world.root, "Milena")
+                assert second.open_with_passphrase(PASSPHRASE).generation == 3
+                assert [r.amount for r in second.store.income] == [20, 7, 11]
+                assert sorted(generation_of_name(item.name) for item in _snapshots(world.fake)) == [1, 2, 2, 3]
+            finally:
+                second.close(discard=True)
+
+
+@pytest.mark.parametrize("newer", [False, True], ids=["damaged-handoff", "higher-generation"])
+def test_handoff_preference_preserves_snapshot_recovery(world: World, newer: bool) -> None:
+    handoff_id = "confirmed-snapshot-0123456789"
+    _plant(world.fake, _records(world.root, "20"), 2, handoff_id)
+    _plant(world.fake, _records(world.root, "30"), 3 if newer else 2, "recovery-snapshot-0123456789")
+    if not newer:
+        world.fake.files[handoff_id].content = b"damaged"
+    _free_lock(world.fake)
+    world.fake.files[LOCK_ID].content = encode_lock(replace(blank_lock(), snapshot_id=handoff_id))
+    status = world.session.open_with_passphrase(PASSPHRASE)
+    assert status.can_edit and status.generation == (3 if newer else 2)
+    assert [r.amount for r in world.session.store.income] == [30]
+    if not newer:
+        assert "Skipped" in status.message
+
+
 def test_first_snapshot_hidden_by_drive_is_found_before_setup(world: World, monkeypatch) -> None:
     assert world.session.open_with_passphrase(PASSPHRASE).mode == MODE_SETUP
     world.fake.hide_created = True

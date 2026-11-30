@@ -47,7 +47,6 @@ from .drive_adapter import (
     DriveUploadUncertain,
     GenerationListing,
     UploadedFile,
-    classify_generation,
     generation_of_name,
     snapshot_order,
 )
@@ -670,7 +669,7 @@ class SnapshotRepository:
                 base_generation=0,
                 local_copy_names=self._copies.names(),
             )
-        ordered = sorted(snapshots, key=snapshot_order)
+        ordered = sorted(snapshots, key=lambda item: _selection_order(item, saved_id))
         skipped: list[SkippedSnapshot] = []
         decrypt_failures: list[DriveFile] = []
         for item in ordered:
@@ -771,16 +770,16 @@ class SnapshotRepository:
 
     def newest_generation(self) -> int:
         """Newest generation in the folder listing. Zero when the folder has none."""
-        files, _ = self._current_files(self._session_ids)
-        newest = self._newest_file(files)
+        files, saved_id = self._current_files(self._session_ids)
+        newest = self._newest_file(files, saved_id)
         return (newest.generation or 0) if newest else 0
 
     def base_is_current(self) -> bool:
         """Compare the loaded snapshot with the exact file a new editor would open."""
         if not self._ready:
             return False
-        files, _ = self._current_files(self._session_ids)
-        return self._matches_base(self._newest_file(files), files)
+        files, saved_id = self._current_files(self._session_ids)
+        return self._matches_base(self._newest_file(files, saved_id), files)
 
     def save(self, store: FinanceStore) -> SaveResult:
         """Upload a new generation when the document changed and the base still matches."""
@@ -944,14 +943,14 @@ class SnapshotRepository:
         """Finish a pending upload by ID without creating or re-sending a file."""
         if not self.confirmation_pending:
             return None
-        files, _ = self._current_files(self._session_ids)
-        return self._confirm_existing(files)
+        files, saved_id = self._current_files(self._session_ids)
+        return self._confirm_existing(files, saved_id)
 
-    def _confirm_existing(self, files: Sequence[DriveFile]) -> SaveResult | None:
+    def _confirm_existing(self, files: Sequence[DriveFile], saved_id: str | None) -> SaveResult | None:
         pending = self._pending_publication
         if (
             pending is not None
-            and _same_snapshot(pending.file, self._newest_file(files))
+            and _same_snapshot(pending.file, self._newest_file(files, saved_id))
             and set(self._conflict_ids(files, pending.file.generation)) == set(pending.result.conflict_file_ids)
         ):
             return self._finish_save(pending, files, self._now())
@@ -963,20 +962,20 @@ class SnapshotRepository:
             return None
         # A listing can lag behind the direct read by ID.
         files = tuple(f for f in files if f.file_id != found.file_id) + (found,)
-        newest = self._newest_file(files)
+        newest = self._newest_file(files, saved_id)
         if newest is None or newest.generation != attempt.metadata.generation:
             return None
-        return self._confirm_upload(attempt, UploadedFile(found, GenerationListing(files, ())))
+        return self._confirm_upload(attempt, UploadedFile(found, GenerationListing(files, ())), saved_id)
 
     def _save(self, store: FinanceStore) -> SaveResult:
         files, previous_id = self._current_files(self._session_ids)
         self._refresh_changed(files)
         if self.confirmation_pending:
-            confirmed = self._confirm_existing(files)
+            confirmed = self._confirm_existing(files, previous_id)
             if confirmed is not None:
                 return confirmed
         base = self.base_generation()
-        current = self._newest_file(files)
+        current = self._newest_file(files, previous_id)
         document = store.to_json_bytes()
         attempt = self._pending_upload
         if not self._matches_base(current, files):
@@ -1040,9 +1039,11 @@ class SnapshotRepository:
             self._pending_upload = attempt
             raise
         self._pending_upload = attempt
-        return self._confirm_upload(attempt, uploaded)
+        return self._confirm_upload(attempt, uploaded, previous_id)
 
-    def _confirm_upload(self, attempt: _PendingUpload, uploaded: UploadedFile) -> SaveResult:
+    def _confirm_upload(
+        self, attempt: _PendingUpload, uploaded: UploadedFile, saved_id: str | None
+    ) -> SaveResult:
         metadata = attempt.metadata
         generation = metadata.generation
         document = attempt.document
@@ -1079,13 +1080,13 @@ class SnapshotRepository:
                 for item in _snapshot_files(uploaded.listing.files)
                 if item.generation == generation and not self._ignored(item)
             ]
-            conflict = classify_generation(visible, generation)
-            current_id = conflict.current.file_id
+            current_id = min(visible, key=lambda item: _selection_order(item, saved_id)).file_id
             adopted = current_id == file_id
             outcome = OUTCOME_CONFLICT
+            selection = "The confirmed save" if current_id == saved_id else "The earlier one"
             message = (
                 f"A conflicting save was detected for generation {generation}. "
-                "Both snapshots were kept. The earlier one is current, and the "
+                f"Both snapshots were kept. {selection} is current, and the "
                 "other remains available. Nothing was discarded."
             )
         self._cache.remember_verified(uploaded.file, opened.metadata)
@@ -1361,9 +1362,9 @@ class SnapshotRepository:
                 raise DriveError("The shared lock does not point to a snapshot in this folder.")
         return files, snapshot_id
 
-    def _newest_file(self, files: Sequence[DriveFile]) -> DriveFile | None:
+    def _newest_file(self, files: Sequence[DriveFile], saved_id: str | None) -> DriveFile | None:
         candidates = (item for item in _snapshot_files(files) if not self._ignored(item))
-        return min(candidates, key=snapshot_order, default=None)
+        return min(candidates, key=lambda item: _selection_order(item, saved_id), default=None)
 
     def _matches_base(self, current: DriveFile | None, files: Sequence[DriveFile]) -> bool:
         if self._base_file is None or current is None:
@@ -1381,6 +1382,16 @@ class SnapshotRepository:
         if len(matches) < 2:
             return ()
         return tuple(matches)
+
+
+def _selection_order(item: DriveFile, saved_id: str | None) -> tuple:
+    """Prefer the confirmed handoff within a generation, even if a peer appears later.
+
+    Higher generations still allow interrupted uploads to be recovered. With
+    no usable handoff, keep the deterministic creation-time fallback.
+    """
+    generation, *tie_breakers = snapshot_order(item)
+    return (generation, item.file_id != saved_id, *tie_breakers)
 
 
 def _snapshot_files(files: Sequence[DriveFile]) -> list[DriveFile]:
