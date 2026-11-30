@@ -1130,7 +1130,16 @@ class SnapshotRepository:
         self._base_conflicts = verified.result.conflict_file_ids
         self._committed = verified.document
         self._pending_publication = None
-        prune = self._prune(files, now=when, protected=verified.file.file_id)
+        try:
+            prune = self._prune(files, now=when, protected=verified.file.file_id)
+        except (DriveError, SnapshotError, OSError):
+            # Publication already committed this dataset. Cleanup cannot turn
+            # that success into a failed restore that rolls back the window.
+            return replace(
+                verified.result,
+                message=verified.result.message
+                + " Backup cleanup could not finish. The saved data is current.",
+            )
         result = replace(verified.result, prune=prune)
         if prune and any(action.status == "failed" for action in prune):
             result = replace(
@@ -1247,8 +1256,8 @@ class SnapshotRepository:
                 actions.append(PruneAction(item.file_id, item.name, "failed"))
                 continue
             if result.trashed:
-                self._cache.forget(item.file_id)
                 self._drop_session(item.file_id)
+                self._cache.forget(item.file_id)
                 actions.append(PruneAction(item.file_id, item.name, "trashed"))
             elif result.skipped_not_owner:
                 actions.append(PruneAction(item.file_id, item.name, NOT_OWNER_SKIPPED))

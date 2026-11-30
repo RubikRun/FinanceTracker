@@ -1313,6 +1313,71 @@ def test_retention_after_restore_keeps_the_previous_latest(world: World, monkeyp
     _same(decrypt(newest.content, PASSPHRASE).plaintext, source.to_json_bytes())
 
 
+@pytest.mark.parametrize("operation", ["save", "restore"])
+def test_committed_data_survives_retention_cache_failure(world: World, monkeypatch, operation) -> None:
+    source = _records(world.root, "11.00")
+    old_id = "snap-0001-abcdefghij"
+    _plant(world.fake, source, 1, old_id)
+    _free_lock(world.fake)
+    session = world.session
+    assert session.open_with_passphrase(PASSPHRASE).generation == 1
+    for amount in ("12.00", "13.00", "14.00"):
+        session.store.add_income(amount, date(2026, 10, 8), "Boris")
+        assert not session.save().dirty
+    previous_id = decode_lock(_locks(world.fake)[0].content).snapshot_id
+    pruned_id = next(
+        item.file_id for item in _snapshots(world.fake)
+        if generation_of_name(item.name) == 2
+    )
+    if operation == "save":
+        session.store.add_income("15.00", date(2026, 10, 8), "Boris")
+        intended = session.store.to_json_bytes()
+    else:
+        intended = source.to_json_bytes()
+
+    cache = session._repo._cache
+    write_cache = cache._write
+    failures = []
+
+    def fail_retention_write():
+        # Verification writes succeed; only forgetting a trashed backup fails.
+        if pruned_id not in cache._verified:
+            failures.append(pruned_id)
+            raise PermissionError("Synthetic retention cache write failure")
+        write_cache()
+
+    with monkeypatch.context() as patch:
+        patch.setattr("finance.snapshots.KEEP_RECENT_SNAPSHOTS", 2)
+        patch.setattr("finance.snapshots.MIN_KNOWN_VALID", 2)
+        patch.setattr(cache, "_write", fail_retention_write)
+        status = (
+            session.save() if operation == "save"
+            else session.restore_backup(f"drive:{old_id}")
+        )
+    assert failures == [pruned_id]
+    assert world.fake.files[pruned_id].trashed
+    assert not world.fake.files[previous_id].trashed
+    assert status.generation == 5 and not status.dirty
+    assert not status.confirmation_pending
+    assert "Saved generation 5" in status.message and "cleanup" in status.message.lower()
+    _same(session.store.to_json_bytes(), intended)
+    saved_id = decode_lock(_locks(world.fake)[0].content).snapshot_id
+    _same(decrypt(world.fake.files[saved_id].content, PASSPHRASE).plaintext, intended)
+
+    # A subsequent edit must extend the committed dataset and remain saveable.
+    session.store.add_income("16.00", date(2026, 10, 8), "Boris")
+    expected = session.store.to_json_bytes()
+    assert session.save().generation == 6
+    assert not session.dirty
+    session.close()
+    reopened = _session(world.adapter, world.root)
+    try:
+        assert reopened.open_with_passphrase(PASSPHRASE).generation == 6
+        _same(reopened.store.to_json_bytes(), expected)
+    finally:
+        reopened.close()
+
+
 def test_corrupt_newest_is_listed_and_not_replaced_on_open(world: World) -> None:
     good = _records(world.root, "5.00")
     _plant(world.fake, good, 1, "snap-0001-abcdefghij")
