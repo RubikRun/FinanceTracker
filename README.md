@@ -95,6 +95,17 @@ python main.py
 
 On Windows, `run.bat` does the same thing with the virtual environment's Python. The current directory must be the project root.
 
+On macOS, make the launcher executable once from the project directory:
+
+```bash
+chmod +x run.command
+```
+
+Then double-click `run.command` in Finder. It uses this checkout's virtual
+environment and the production profile, even if a dry-run profile variable was
+previously set. Keep the launcher in the project folder; use a Finder alias if
+you want a shortcut on the Desktop.
+
 Which data the window opens depends on the profile for this process:
 
 | Profile | Where it lives | What `python main.py` does |
